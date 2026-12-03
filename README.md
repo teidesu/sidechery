@@ -15,9 +15,11 @@ it is currently recommended to use [helium](https://helium.computer), with the f
 - Browser layout: vertical
   - Show vertical tabs on right side: on (if you want sidechery to be on the left, to avoid hover-reveal conflicts)
 - Side panel position -> Helium Panels: Left (i.e. opposite of the above)
-- Frameless mode: on
-  - Always show the sidebar: off
 - *(optional)* Show a rounded frame around web contents: off
+
+and then move the native tabs by either:
+- Frameless mode: off + collapse the side tabs as much as possible so that they're just one column of icons (this causes the tabs to technically show up twice, but at least the scrollbar is accesible)
+- Frameless mode: on + Always show the sidebar: off (but it makes the scrollbar hard to access because of reveal-on-hover logic) 
 
 > go upvote my [helium#2490 issue](https://github.com/imputnet/helium/issues/2490) to hopefully improve the situation!
 
