@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { createPlaceholderUrl } from 'src/utils'
 import { NOID } from 'src/defaults'
-import { CHROMIUM_RESTORE_TIMEOUT, watchChromiumCache } from 'src/services/tabs-cache'
+import {
+  CHROMIUM_RESTORE_TIMEOUT,
+  getChromiumStartupTabId,
+  watchChromiumCache,
+} from 'src/services/tabs-cache'
 import type { NativeTab, Stored, TabCache } from 'src/types'
 
 const mocks = vi.hoisted(() => ({
@@ -419,6 +423,40 @@ test.each([false, true])(
     }
   }
 )
+
+test('an unresolved first tab remains a candidate when the restored batch gets its URLs', async () => {
+  const initial = native(1, [''])
+  query.mockResolvedValue(initial)
+  const shellId = getChromiumStartupTabId(initial)
+  expect(shellId).toBeUndefined()
+  await expect(Tabs.getChromiumTabsCache(1, 'restoring', shellId)).resolves.toBeNull()
+  expect(mocks.set).not.toHaveBeenCalled()
+
+  const complete = native(1, [a, b, c])
+  const check = watchChromiumCache(initial, 0)
+  expect(check(initial, 500)).toBeUndefined()
+  const retry = check(complete, 1000)
+  if (!retry) throw Error('Expected a restore check')
+  query.mockResolvedValue(complete)
+  await expect(
+    Tabs.getChromiumTabsCache(1, 'restoring', retry.startupTabId, retry.settled)
+  ).resolves.toMatchObject({
+    100: { panelId: 'tree' },
+    101: { parentId: 100, panelId: 'tree' },
+    102: { parentId: 101, panelId: 'tree' },
+  })
+})
+
+test('restores the other tabs when the known shell navigates before the first background claim', async () => {
+  query.mockResolvedValue(native(1, [a, a, b, c]))
+  const result = await Tabs.getChromiumTabsCache(1, 'restoring', 100)
+  expect(result).toMatchObject({
+    101: { panelId: 'tree' },
+    102: { parentId: 101, panelId: 'tree' },
+    103: { parentId: 102, panelId: 'tree' },
+  })
+  expect(result).not.toHaveProperty('100')
+})
 
 test('rechecks the shell seen by the sidebar before the first background claim', async () => {
   stored.tabsDataCache = [[oldCache[0]]]

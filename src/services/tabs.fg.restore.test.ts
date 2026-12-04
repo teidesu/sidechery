@@ -6,6 +6,7 @@ import * as Tabs from 'src/services/tabs.fg'
 import * as Sidebar from 'src/services/sidebar.fg'
 import * as Favicons from 'src/services/favicons.fg'
 import * as IPC from 'src/services/ipc'
+import * as SessionValues from 'src/services/session-values'
 import * as Windows from 'src/services/windows.fg'
 import { CHROMIUM_RESTORE_TIMEOUT, findChromiumTabCache } from 'src/services/tabs-cache'
 import type { TabCache } from 'src/types'
@@ -135,14 +136,21 @@ describe('Tabs.restoreTab()', () => {
     }
   })
 
-  test.each([false, true])(
-    'the first lookup sends the shell ID and loads any newly restored batch (batch: %s)',
-    async hasBatch => {
+  test.each([
+    [true, false],
+    [true, true],
+    [false, true],
+  ])(
+    'loads tabs restored between queries (shell: %s, new batch: %s)',
+    async (hasShell, hasBatch) => {
       const shell = new MTab({ id: 40, url: 'chrome://newtab/' })
-      const root = new MTab({ id: 41, index: 1, url: 'https://example.com/root' })
-      const child = new MTab({ id: 42, index: 2, url: 'https://example.com/child' })
+      const root = new MTab({ id: 41, index: hasShell ? 1 : 0, url: 'https://example.com/root' })
+      const child = new MTab({ id: 42, index: root.index + 1, url: 'https://example.com/child' })
       const panel = Sidebar.createTabsPanel({ id: 'tree' })
-      const query = vi.fn().mockResolvedValueOnce([shell]).mockResolvedValue([shell, root, child])
+      const fallback = Sidebar.createTabsPanel({ id: 'fallback' })
+      const initial = hasShell ? [shell] : [root]
+      const restored = hasShell ? [shell, root, child] : [root, child]
+      const query = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(restored)
       vi.stubGlobal('browser', {
         ...browser,
         tabs: { ...browser.tabs, query, update: vi.fn().mockResolvedValue(undefined) },
@@ -152,9 +160,16 @@ describe('Tabs.restoreTab()', () => {
         42: { id: 42, url: child.url, parentId: 41, panelId: panel.id },
       }
       const request = vi.spyOn(IPC, 'bg').mockResolvedValue(hasBatch ? cache : undefined)
+      const session = vi.spyOn(SessionValues, 'getTabValue')
+      session.mockImplementation(async id => {
+        if (id === root.id) {
+          return { id, panelId: panel.id, parentId: NOID, customTitle: 'Current title' }
+        }
+        if (id === child.id) return { id, panelId: fallback.id, parentId: NOID }
+      })
       vi.spyOn(Tabs, 'listenersAreSet', 'get').mockReturnValue(true)
-      Sidebar.setPanels([panel])
-      Sidebar.setPanelsById({ [panel.id]: panel })
+      Sidebar.setPanels([fallback, panel])
+      Sidebar.setPanelsById({ [fallback.id]: fallback, [panel.id]: panel })
       vi.spyOn(Sidebar, 'hasTabs', 'get').mockReturnValue(true)
       try {
         await Tabs.TESTING.restoreTabsState(undefined, true)
@@ -163,11 +178,14 @@ describe('Tabs.restoreTab()', () => {
           'getChromiumTabsCache',
           Windows.id,
           Windows.uniqWinId,
-          40
+          ...(hasShell ? [shell.id] : [])
         )
         expect(query).toHaveBeenCalledTimes(hasBatch ? 2 : 1)
-        expect(Tabs.list.map(tab => tab.id)).toEqual(hasBatch ? [40, 41, 42] : [40])
+        expect(Tabs.list.map(tab => tab.id)).toEqual(
+          (hasBatch ? restored : initial).map(tab => tab.id)
+        )
         if (hasBatch) expect(Tabs.byId[42]).toMatchObject({ parentId: 41, panelId: panel.id })
+        if (!hasShell) expect(Tabs.byId[41]).toMatchObject({ customTitle: 'Current title' })
       } finally {
         vi.unstubAllGlobals()
         Tabs.setList([])

@@ -411,6 +411,7 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
 
   let tabs: T.Tab[] | undefined
   let tabsCache: Record<ID, T.TabCache> | undefined
+  let nativeIdsBeforeRefresh: Set<string> | undefined
   let tabsSessionData: (T.TabSessionData | undefined)[] | undefined
 
   const lastPanel = Sidebar.panels.find(p => Utils.isTabsPanel(p))
@@ -427,9 +428,10 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
       chromiumCacheChecked = true
       tabsCache = result ?? undefined
       // The first restored batch can arrive between the sidebar and background queries.
-      if (!startupCache && shellId !== undefined && tabsCache) {
-        const ids = Object.keys(tabsCache)
-        if (ids.some(id => id !== String(shellId))) {
+      if (!startupCache && tabsCache) {
+        const knownIds = new Set(nativeTabs.map(tab => String(tab.id)))
+        if (Object.keys(tabsCache).some(id => !knownIds.has(id))) {
+          nativeIdsBeforeRefresh = knownIds
           nativeTabs = await browser.tabs.query({ windowId }).catch(() => nativeTabs)
         }
       }
@@ -446,9 +448,12 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
 
   // From session data
   else {
-    const querying = nativeTabs.map(t =>
-      SessionValues.getTabValue<T.TabSessionData>(t.id, 'data').catch(() => undefined)
-    )
+    const querying = nativeTabs.map(({ id }) => {
+      // Late-restored tabs may have provisional session data from onCreated.
+      const arrivedDuringRefresh = nativeIdsBeforeRefresh && !nativeIdsBeforeRefresh.has(String(id))
+      if (tabsCache?.[id] && (tabsCache === startupCache || arrivedDuringRefresh)) return
+      return SessionValues.getTabValue<T.TabSessionData>(id, 'data').catch(() => undefined)
+    })
     try {
       tabsSessionData = (await Promise.all(querying)) ?? []
     } catch (err) {
@@ -456,13 +461,6 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
       tabsSessionData = []
     }
 
-    // Chrome's late-restored tabs may already have provisional session metadata
-    // from onCreated. Use the newly claimed cache for those matched tabs.
-    if (tabsCache && tabsCache === startupCache) {
-      tabsSessionData = tabsSessionData.map((data, i) =>
-        tabsCache[nativeTabs[i].id] ? undefined : data
-      )
-    }
     tabs = tabsCache
       ? restoreTabsFromCache(nativeTabs, tabsCache, lastPanel, tabsSessionData)
       : restoreTabsFromSessionData([...nativeTabs], tabsSessionData, lastPanel)

@@ -15,7 +15,7 @@ function tabKey(url: string | undefined, pinned: boolean): string | undefined {
 export function isChromiumStartupTab(tab?: Readonly<NativeTab>): boolean {
   if (!tab || tab.pinned) return false
   const url = tab.pendingUrl || tab.url
-  return !url || url === 'about:blank' || url === 'about:newtab' || url === 'chrome://newtab/'
+  return url === 'about:blank' || url === 'about:newtab' || url === 'chrome://newtab/'
 }
 
 export function chromiumRestoreCandidates<T extends Readonly<NativeTab>>(
@@ -23,8 +23,8 @@ export function chromiumRestoreCandidates<T extends Readonly<NativeTab>>(
   startupTabId: ID
 ): T[] | undefined {
   const shell = tabs.find(tab => tab.id === startupTabId)
-  // Typing into the original New Tab is normal browsing, not a restored tab.
-  if (shell && !isChromiumStartupTab(shell)) return
+  // Navigating the original New Tab alone is not evidence of a restore.
+  if (shell && tabs.length === 1 && !isChromiumStartupTab(shell)) return
   return tabs.filter(tab => tab !== shell)
 }
 

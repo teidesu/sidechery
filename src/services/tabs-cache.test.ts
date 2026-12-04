@@ -139,10 +139,17 @@ describe('Chromium startup cache watch', () => {
     expect(check(last, 60_000)).toEqual({ startupTabId: 1, settled: true })
   })
 
-  test('still refuses in-place New Tab navigation at the settled check', () => {
+  test('still refuses in-place New Tab navigation at the settled check if the shell is alone', () => {
     const check = watchChromiumCache([shell], 0)
     expect(check([shell, tab(2, root)], 1000)).toBeTruthy()
-    expect(check([tab(1, root), tab(2, child)], 60_000)).toBe(false)
+    expect(check([tab(1, other)], 60_000)).toBe(false)
+  })
+
+  test('keeps watching other tabs when the original shell navigates', () => {
+    const check = watchChromiumCache([shell], 0)
+    const tabs = [tab(1, other), tab(2, root), tab(3, child)]
+    expect(check(tabs, 1000)).toEqual({ startupTabId: 1, settled: false })
+    expect(check(tabs, 60_000)).toEqual({ startupTabId: 1, settled: true })
   })
 
   test('does not start watching a new batch after the deadline', () => {
