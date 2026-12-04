@@ -35,12 +35,14 @@ void (async () => {
     Logs.err('Cannot parse url')
     const titleNoteEl = document.getElementById('title_note')
     if (titleNoteEl) titleNoteEl.textContent = 'Cannot parse url...'
+    document.body.removeAttribute('data-loading')
     return
   }
 
   const deferred = getDeferredTabInfo(window.location.href)
   document.title = title || deferred?.url || ''
   if (deferred && (await openDeferredTab(deferred.url))) return
+  document.body.removeAttribute('data-loading')
 
   const initData: PlaceholderPageInitData = await IPPC.init(InstanceType.url, setHash, {})
 

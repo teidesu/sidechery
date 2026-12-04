@@ -283,7 +283,9 @@ async function openSelectedTabs(how: SnapOpenType): Promise<void> {
     let activePanel
     if (Info.isChromium) {
       activePanel = await IPC.sidebar(windowId, 'getActivePanelConfig').catch(() => undefined)
-      for (const item of items) item.url = Utils.deferTabUrl(item.url, item.title)
+      if (!Windows.incognito) {
+        for (const item of items) item.url = Utils.deferTabUrl(item.url, item.title)
+      }
     } else {
       activePanel = await browser.sidebarAction
         .isOpen({ windowId })

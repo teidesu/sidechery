@@ -34,6 +34,7 @@ export default defineBackground(() => {
 
   IPC.registerActions({
     cacheTabsData: Tabs.cacheTabsData,
+    getChromiumTabsCache: Tabs.getChromiumTabsCache,
     getGroupPageInitData: Tabs.getGroupPageInitData,
     getPlaceholderPageInitData: Tabs.getPlaceholderPageInitData,
     tabsApiProxy: Tabs.tabsApiProxy,

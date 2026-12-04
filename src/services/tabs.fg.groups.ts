@@ -24,7 +24,8 @@ export function linkGroupWithPinnedTab(groupTab: T.Tab, tabs: T.Tab[]): void {
   let pinnedTab: T.Tab | undefined
   for (const tab of tabs) {
     if (!tab.pinned) break
-    if (tab.pinned && tab.cookieStoreId === ctx && tab.url === url) {
+    const deferred = Utils.getDeferredTabInfo(tab.url) ?? Utils.getDeferredTabInfo(tab.pendingUrl)
+    if (tab.cookieStoreId === ctx && (deferred?.url ?? tab.url) === url) {
       pinnedTab = tab
       break
     }

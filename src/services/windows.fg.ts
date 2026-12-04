@@ -61,7 +61,8 @@ export async function load(): Promise<void> {
   // Generate unique window id
   if (uniqWinId === NOID) {
     uniqWinId = Utils.uid()
-    SessionValues.setWindowValue(sessionWindowId, 'uniqWinId', uniqWinId)
+    const savingId = SessionValues.setWindowValue(sessionWindowId, 'uniqWinId', uniqWinId)
+    if (Info.isChromium) await savingId.catch(err => Logs.warn('Cannot save window identity:', err))
   }
 
   incognito = currentWindow.incognito

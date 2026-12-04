@@ -118,7 +118,9 @@ export async function createWithTabs(
       const conf: CreateProps = { url: info.url, windowId: window.id, index: index++ }
       if (info.pinned) conf.pinned = true
       conf.active = lazyRestore ? info === activeItem : !!info.active
-      if (lazyRestore && !conf.active) conf.url = Utils.deferTabUrl(info.url, info.title)
+      // Chromium's default spanning mode cannot load extension pages in private tabs.
+      if (lazyRestore && !isPrivate && !conf.active)
+        conf.url = Utils.deferTabUrl(info.url, info.title)
 
       if (info.url && !info.pinned && !info.active) conf.discarded = true
       if (info.title && conf.discarded) conf.title = info.title

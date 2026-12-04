@@ -6,11 +6,12 @@
   <meta http-equiv="X-UA-Compatible" content="ie=edge">
   <style>
     :root { color-scheme: light dark; background-color: light-dark(#eee, #333); }
+    body[data-loading] > :is(h2, p, main) { visibility: hidden; }
   </style>
   <link rel="stylesheet" type="text/css" href="../styles/page.url/url.styl" id="theme_link">
   <title>Unavailable URL</title>
 </head>
-<body id="root">
+<body id="root" data-loading>
   <div
     id="moz_dialog_color_scheme_probe"
     style="background-color: -moz-dialog; color: -moz-dialogtext; position: absolute; width: 0; height: 0;">

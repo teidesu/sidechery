@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { createGroupUrl, createPlaceholderUrl } from 'src/utils'
-import { findChromiumTabCache } from 'src/services/tabs-cache'
+import { findChromiumTabCache, matchChromiumWindowCaches } from 'src/services/tabs-cache'
 import type { NativeTab, TabCache } from 'src/types'
 
 function tab(id: ID, url?: string, props?: Partial<NativeTab>): NativeTab {
@@ -51,6 +51,49 @@ describe('Chromium restart cache', () => {
     expect(findChromiumTabCache([tab(3, root), tab(4, other)], [cache])).toBeUndefined()
     expect(findChromiumTabCache([tab(3, root, { pinned: true })], [[cache[0]]])).toBeUndefined()
     expect(findChromiumTabCache([tab(3, root)], [[cache[0]], [{ ...cache[0] }]])).toBeUndefined()
+  })
+
+  test('uses the full order to distinguish windows with the same set of URLs', () => {
+    const a = [
+      { id: 1, url: root },
+      { id: 2, url: child },
+      { id: 3, url: other },
+    ]
+    const b = [
+      { id: 4, url: other },
+      { id: 5, url: child },
+      { id: 6, url: root },
+    ]
+    const matches = matchChromiumWindowCaches(
+      [
+        { id: 101, tabs: [tab(11, root), tab(12, child), tab(13, other)] },
+        { id: 102, tabs: [tab(21, other), tab(22, child), tab(23, root)] },
+      ],
+      [b, a]
+    )
+    expect(matches.get(101)?.cache).toBe(a)
+    expect(matches.get(102)?.cache).toBe(b)
+  })
+
+  test('reserves a complete match before a similar partial window can take its cache', () => {
+    const a = [
+      { id: 1, url: root },
+      { id: 2, url: child },
+      { id: 3, url: other },
+    ]
+    const windows = [
+      { id: 101, tabs: [tab(11, root), tab(12, child)] },
+      { id: 102, tabs: [tab(21, root), tab(22, child), tab(23, other)] },
+    ]
+    const matches = matchChromiumWindowCaches(windows, [a])
+    expect(matches.has(101)).toBe(false)
+    expect(matches.get(102)?.cache).toBe(a)
+    expect(
+      matchChromiumWindowCaches(
+        [windows[0], { id: 103, tabs: [tab(31, root), tab(32, child)] }],
+        [a]
+      ).size
+    ).toBe(0)
   })
 
   test('matches duplicate URLs in order only when their counts agree', () => {

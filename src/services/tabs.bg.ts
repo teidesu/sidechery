@@ -18,7 +18,7 @@ import * as TabEvents from 'src/services/tabs-events'
 import * as ContextMenu from 'src/services/context-menu'
 import * as Info from 'src/services/info'
 import * as SessionValues from 'src/services/session-values'
-import { findChromiumTabCache } from 'src/services/tabs-cache'
+import { isChromiumStartupTab, matchChromiumWindowCaches } from 'src/services/tabs-cache'
 import { DetachedTabsInfo } from 'src/services/tabs.fg.move'
 import { translate } from 'src/dict'
 
@@ -583,69 +583,146 @@ function onTabDetached(id: ID, info: browser.tabs.DetachInfo): void {
   }
 }
 
-let chromiumCacheLoaded: Promise<void> | undefined
+// Keep unmatched entries from previous sessions until a live window claims them.
+// Serialize claims and writes so two sidebars never consume the same old cache.
+let retainedChromiumCaches: T.TabCache[][] | undefined
+let chromiumCacheQueue = Promise.resolve()
 
-async function loadChromiumWindowCaches() {
-  const { tabsDataCache } = await browser.storage.local.get<T.Stored>('tabsDataCache')
-  if (!tabsDataCache?.length) return
-
-  const tabsByWindow = new Map<ID, T.NativeTab[]>()
-  for (const tab of await browser.tabs.query({})) {
-    if (tab.incognito) continue
-    const tabs = tabsByWindow.get(tab.windowId)
-    if (tabs) tabs.push(tab)
-    else tabsByWindow.set(tab.windowId, [tab])
-  }
-  const windows = await Promise.all(
-    Array.from(tabsByWindow, async ([id, tabs]) => ({
-      id,
-      tabs: tabs.sort((a, b) => a.index - b.index),
-      uniqWinId: await SessionValues.getWindowValue<ID>(id, 'uniqWinId').catch(() => undefined),
-    }))
+function withChromiumCache<T>(action: () => Promise<T>): Promise<T> {
+  const result = chromiumCacheQueue.then(action)
+  chromiumCacheQueue = result.then(
+    () => {},
+    () => {}
   )
+  return result
+}
 
-  // Keep caches for windows whose sidebars have not yet written after a worker wake.
-  // Claim exact identities first; do not assign a URL-matched cache to two windows.
-  const unclaimed = new Set(tabsDataCache)
-  const unknown = windows.filter(win => {
-    const cache = tabsDataCache.find(
-      cache => win.uniqWinId && cache[0]?.uniqWinId === win.uniqWinId
-    )
-    if (!cache) return true
-    unclaimed.delete(cache)
-    Tabs.cacheByWin[win.id] ??= cache
-    return false
-  })
-  const candidates = [...unclaimed]
-  const matches = unknown.map(win => ({
-    id: win.id,
-    match: findChromiumTabCache(win.tabs, candidates),
-  }))
-  for (const { id, match } of matches) {
-    if (!match || matches.some(other => other.id !== id && other.match?.cache === match.cache)) {
-      continue
-    }
-    Tabs.cacheByWin[id] ??= match.cache
+async function getRetainedChromiumCaches(): Promise<T.TabCache[][]> {
+  if (!retainedChromiumCaches) {
+    const stored = await browser.storage.local.get<T.Stored>('tabsDataCache')
+    retainedChromiumCaches = stored.tabsDataCache ?? []
   }
+  return retainedChromiumCaches
+}
+
+async function saveChromiumCaches(retained: T.TabCache[][], claimed?: T.TabCache[]) {
+  const active = Object.values(Tabs.cacheByWin).filter(tabs => tabs.length)
+  const activeIds = new Set(active.map(tabs => tabs[0].uniqWinId).filter(Boolean))
+  const keep = retained.filter(cache => cache !== claimed && !activeIds.has(cache[0]?.uniqWinId))
+  await Store.set({ tabsDataCache: [...active, ...keep] })
+  retainedChromiumCaches = keep
+}
+
+export function getChromiumTabsCache(
+  windowId: ID,
+  uniqWinId: ID,
+  startupTabId?: ID
+): Promise<Record<ID, T.TabCache> | undefined> {
+  const afterStartup = startupTabId !== undefined && startupTabId !== null
+  return withChromiumCache(async () => {
+    const retained = await getRetainedChromiumCaches()
+    const previous = Tabs.cacheByWin[windowId]
+    if (previous && !afterStartup) return Object.fromEntries(previous.map(tab => [tab.id, tab]))
+    if (!retained.length) return
+
+    const tabsByWindow = new Map<ID, T.NativeTab[]>()
+    for (const tab of await browser.tabs.query({})) {
+      if (tab.incognito) continue
+      const tabs = tabsByWindow.get(tab.windowId)
+      if (tabs) tabs.push(tab)
+      else tabsByWindow.set(tab.windowId, [tab])
+    }
+    const candidates = await Promise.all(
+      Array.from(tabsByWindow, async ([id, tabs]) => ({
+        id,
+        // Ignore only the original startup shell, not New Tabs in the restored session.
+        tabs: tabs
+          .filter(tab => tab.id !== startupTabId || !isChromiumStartupTab(tab))
+          .sort((a, b) => a.index - b.index),
+        uniqWinId:
+          id === windowId
+            ? uniqWinId
+            : await SessionValues.getWindowValue<ID>(id, 'uniqWinId').catch(() => undefined),
+      }))
+    )
+    const live = candidates.find(win => win.id === windowId)
+    if (!live?.tabs.length) return
+    if (!(await browser.windows.get(windowId, { populate: false }).catch(() => undefined))) return
+    if (Tabs.cacheByWin[windowId] !== previous || (Tabs.ready && !Windows.byId.has(windowId)))
+      return
+
+    const owned = new Set(
+      Object.values(Tabs.cacheByWin)
+        .map(cache => cache[0]?.uniqWinId)
+        .filter(Boolean)
+    )
+    const available = retained.filter(
+      cache =>
+        !owned.has(cache[0]?.uniqWinId) && (!afterStartup || cache[0]?.uniqWinId !== uniqWinId)
+    )
+    const eligible = candidates.filter(
+      win =>
+        win.id === windowId ||
+        (!Tabs.cacheByWin[win.id] && (!Tabs.ready || Windows.byId.has(win.id)))
+    )
+    const match = matchChromiumWindowCaches(eligible, available).get(windowId)
+    if (!match?.matches) return
+
+    // Store live IDs and the current session identity so the claim survives an
+    // MV3 worker restart. Other windows cannot take this cache while it's owned.
+    const ids = new Map(
+      live.tabs.flatMap(tab => {
+        const entry = match.tabs[tab.id]
+        return entry ? [[entry.id, tab.id] as const] : []
+      })
+    )
+    const claimed = live.tabs.flatMap<T.TabCache>(tab => {
+      const entry = match.tabs[tab.id]
+      if (!entry) return []
+      return [
+        { ...entry, id: tab.id, parentId: ids.get(entry.parentId ?? D.NOID), uniqWinId: undefined },
+      ]
+    })
+    claimed[0].uniqWinId = uniqWinId
+    Tabs.cacheByWin[windowId] = claimed
+    try {
+      await saveChromiumCaches(retained, match.cache)
+    } catch (err) {
+      if (Tabs.cacheByWin[windowId] === claimed) {
+        if (previous) Tabs.cacheByWin[windowId] = previous
+        else delete Tabs.cacheByWin[windowId]
+      }
+      throw err
+    }
+    return Object.fromEntries(claimed.map(tab => [tab.id, tab]))
+  })
 }
 
 let cacheTabsDataTimeout: number | undefined
 export function cacheTabsData(windowId: ID, tabs: T.TabCache[], delay = 300): void {
   if (!tabs || (Info.isChromium && !tabs.length)) return
-  // Logs.info('Tabs.cacheTabsData:', windowId)
 
   Tabs.cacheByWin[windowId] = tabs
 
   clearTimeout(cacheTabsDataTimeout)
-  cacheTabsDataTimeout = setTimeout(async () => {
+  cacheTabsDataTimeout = setTimeout(() => {
     if (Info.isChromium) {
-      try {
-        await (chromiumCacheLoaded ??= loadChromiumWindowCaches())
-      } catch (err) {
-        chromiumCacheLoaded = undefined
-        Logs.err('Tabs.cacheTabsData: Cannot load existing window caches', err)
-        return
-      }
+      withChromiumCache(async () => {
+        const retained = await getRetainedChromiumCaches()
+        for (const [id, cache] of Object.entries(Tabs.cacheByWin)) {
+          if (cache[0].uniqWinId) continue
+          // Background-created windows have no sidebar-assigned session ID yet.
+          const windowId = Number(id)
+          let uniqWinId = await SessionValues.getWindowValue<ID>(windowId, 'uniqWinId')
+          if (!uniqWinId) {
+            uniqWinId = Utils.uid()
+            await SessionValues.setWindowValue(windowId, 'uniqWinId', uniqWinId)
+          }
+          if (Tabs.cacheByWin[windowId] === cache) cache[0].uniqWinId = uniqWinId
+        }
+        await saveChromiumCaches(retained)
+      }).catch(err => Logs.err('Tabs.cacheTabsData: Cannot save Chromium window caches', err))
+      return
     }
     const tabsData = Object.values(Tabs.cacheByWin).filter(tabs => tabs.length)
     Store.set({ tabsDataCache: tabsData })
@@ -745,6 +822,7 @@ async function getStoredTabsTreeData(tabs: T.BgTab[]): Promise<T.TabsTreeData> {
 export async function initInternalPageScripts(tabs: T.BgTab[]) {
   for (const tab of tabs) {
     if (!Windows.byId.has(tab.windowId)) continue
+    if (Utils.getDeferredTabInfo(tab.url) || Utils.getDeferredTabInfo(tab.pendingUrl)) continue
 
     if (tab.internal === undefined) tab.internal = tab.url.startsWith(D.ADDON_HOST)
     const isGroup = Utils.isGroupUrl(tab.url)

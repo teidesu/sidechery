@@ -2,75 +2,120 @@ import { NOID } from 'src/defaults'
 import type { NativeTab, TabCache } from 'src/types'
 import { restoreUrl } from 'src/utils'
 
-function groupByUrl<T>(
-  tabs: readonly T[],
-  getUrl: (tab: T) => string | undefined,
-  isPinned: (tab: T) => boolean
-) {
-  const groups = new Map<string, T[]>()
-  for (const tab of tabs) {
-    let url = restoreUrl(getUrl(tab))
-    if (!url) continue
-    if (url === 'about:newtab') url = 'chrome://newtab/'
-    const key = `${isPinned(tab)}:${url}`
-    if (!groups.has(key)) groups.set(key, [tab])
-    else groups.get(key)?.push(tab)
-  }
+type CacheWindow = { id: ID; tabs: readonly Readonly<NativeTab>[]; uniqWinId?: ID }
+type Match = { cache: TabCache[]; tabs: Record<ID, TabCache>; matches: number; rank: number }
+
+function tabKey(url: string | undefined, pinned: boolean): string | undefined {
+  url = restoreUrl(url)
+  if (!url) return
+  if (url === 'about:newtab') url = 'chrome://newtab/'
+  return `${pinned}:${url}`
+}
+
+export function isChromiumStartupTab(tab?: Readonly<NativeTab>): boolean {
+  if (!tab || tab.pinned) return false
+  const url = tab.pendingUrl || tab.url
+  return !url || url === 'about:blank' || url === 'about:newtab' || url === 'chrome://newtab/'
+}
+
+function groupIndexes(keys: (string | undefined)[]) {
+  const groups = new Map<string, number[]>()
+  keys.forEach((key, index) => {
+    if (!key) return
+    const group = groups.get(key)
+    if (group) group.push(index)
+    else groups.set(key, [index])
+  })
   return groups
+}
+
+function matchCache(win: CacheWindow, cache: TabCache[]): Match | undefined {
+  const { tabs, uniqWinId } = win
+  if (!tabs.length || !cache.length) return
+  if (uniqWinId && uniqWinId !== NOID && cache[0].uniqWinId === uniqWinId) {
+    const ids = new Set(tabs.map(tab => tab.id))
+    const entries = cache.filter(entry => ids.has(entry.id))
+    return {
+      cache,
+      tabs: Object.fromEntries(entries.map(entry => [entry.id, entry])),
+      matches: entries.length,
+      rank: 3,
+    }
+  }
+
+  const nativeKeys = tabs.map(tab => tabKey(tab.pendingUrl || tab.url, tab.pinned))
+  const cachedKeys = cache.map(entry => tabKey(entry.url, !!entry.pin))
+  if (
+    nativeKeys.length === cachedKeys.length &&
+    nativeKeys.every((key, index) => key && key === cachedKeys[index])
+  ) {
+    return {
+      cache,
+      tabs: Object.fromEntries(tabs.map((tab, index) => [tab.id, cache[index]])),
+      matches: tabs.length,
+      rank: 2,
+    }
+  }
+
+  // Otherwise match URL and pin state. Unequal counts make duplicates ambiguous.
+  const cachedGroups = groupIndexes(cachedKeys)
+  const matched: Record<ID, TabCache> = {}
+  let matches = 0
+  for (const [key, nativeGroup] of groupIndexes(nativeKeys)) {
+    const cachedGroup = cachedGroups.get(key)
+    if (cachedGroup?.length !== nativeGroup.length) continue
+    nativeGroup.forEach(
+      (tabIndex, index) => (matched[tabs[tabIndex].id] = cache[cachedGroup[index]])
+    )
+    matches += nativeGroup.length
+  }
+  if (matches <= Math.max(cache.length, tabs.length) / 2) return
+  return {
+    cache,
+    tabs: matched,
+    matches,
+    rank: matches === tabs.length && matches === cache.length ? 1 : 0,
+  }
+}
+
+function compare(a: Match, b: Match): number {
+  return a.rank - b.rank || a.matches - b.matches
+}
+
+/** Match all live windows together; only unambiguous best matches get a cache. */
+export function matchChromiumWindowCaches(
+  windows: CacheWindow[],
+  caches: TabCache[][]
+): Map<ID, Match> {
+  let pairs = windows.flatMap(win =>
+    caches.flatMap(cache => {
+      const match = matchCache(win, cache)
+      return match ? [{ id: win.id, match }] : []
+    })
+  )
+  const result = new Map<ID, Match>()
+  while (pairs.length) {
+    const winners = pairs.filter(
+      pair =>
+        !pairs.some(
+          other =>
+            other !== pair &&
+            (other.id === pair.id || other.match.cache === pair.match.cache) &&
+            compare(other.match, pair.match) >= 0
+        )
+    )
+    if (!winners.length) break
+    const claimed = new Set(winners.map(pair => pair.match.cache))
+    for (const pair of winners) result.set(pair.id, pair.match)
+    pairs = pairs.filter(pair => !result.has(pair.id) && !claimed.has(pair.match.cache))
+  }
+  return result
 }
 
 export function findChromiumTabCache(
   tabs: readonly Readonly<NativeTab>[],
   caches: TabCache[][],
   uniqWinId?: ID
-): { cache: TabCache[]; tabs: Record<ID, TabCache>; matches: number } | undefined {
-  if (!tabs.length) return
-
-  // storage.session survives a service worker restart, but not a browser restart.
-  // Only trust native tab IDs when the unique window ID still matches.
-  if (uniqWinId && uniqWinId !== NOID) {
-    const cache = caches.find(cache => cache[0]?.uniqWinId === uniqWinId)
-    if (cache) {
-      const ids = new Set(tabs.map(tab => tab.id))
-      const matched = cache.filter(entry => ids.has(entry.id))
-      return {
-        cache,
-        tabs: Object.fromEntries(matched.map(entry => [entry.id, entry])),
-        matches: matched.length,
-      }
-    }
-  }
-
-  // After a browser restart Chrome gives the restored tabs new IDs. Match URLs
-  // and pin state, allowing missing/new tabs without discarding the entire cache.
-  const nativeGroups = groupByUrl(
-    tabs,
-    tab => tab.pendingUrl || tab.url,
-    tab => tab.pinned
-  )
-  let best: ReturnType<typeof findChromiumTabCache>
-  let tied = false
-  for (const cache of caches) {
-    const cachedGroups = groupByUrl(
-      cache,
-      entry => entry.url,
-      entry => !!entry.pin
-    )
-    const matched: Record<ID, TabCache> = {}
-    let matches = 0
-    for (const [key, nativeGroup] of nativeGroups) {
-      const cachedGroup = cachedGroups.get(key)
-      // An insertion or removal of a duplicate makes its identity ambiguous.
-      if (cachedGroup?.length !== nativeGroup.length) continue
-      nativeGroup.forEach((tab, index) => (matched[tab.id] = cachedGroup[index]))
-      matches += nativeGroup.length
-    }
-    if (matches <= Math.max(cache.length, tabs.length) / 2) continue
-    if (best?.matches === matches) tied = true
-    else if (!best || matches > best.matches) {
-      best = { cache, tabs: matched, matches }
-      tied = false
-    }
-  }
-  if (!tied) return best
+): Match | undefined {
+  return matchChromiumWindowCaches([{ id: 0, tabs, uniqWinId }], caches).get(0)
 }

@@ -22,7 +22,7 @@ import * as Preview from 'src/services/tabs.fg.preview'
 import * as SessionValues from 'src/services/session-values'
 import * as TabsApi from 'src/services/tabs-api'
 import * as Info from 'src/services/info'
-import { findChromiumTabCache } from 'src/services/tabs-cache'
+import { isChromiumStartupTab } from 'src/services/tabs-cache'
 
 import * as Tabs from 'src/services/tabs.fg'
 
@@ -330,6 +330,10 @@ export function reloadInShadowMode() {
 //   Logs.info(msg, '\n' + dbg.join('\n'))
 // }
 
+let chromiumStartupTabId: ID | undefined
+let checkingChromiumStartupRestore = false
+let chromiumStartupCache: Record<ID, T.TabCache> | undefined
+
 async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Promise<void> {
   if (!Sidebar.hasTabs) return
 
@@ -361,7 +365,9 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
     browser.tabs.query({
       windowId: Info.isChromium ? Windows.id : browser.windows.WINDOW_ID_CURRENT,
     }),
-    sessionOnly ? ({} as T.Stored) : browser.storage.local.get<T.Stored>('tabsDataCache'),
+    sessionOnly || Info.isChromium
+      ? ({} as T.Stored)
+      : browser.storage.local.get<T.Stored>('tabsDataCache'),
   ])
   const nativeTabs = Utils.settledOr(results[0], [])
   const storage = Utils.settledOr(results[1], {})
@@ -383,16 +389,22 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
   const lastPanel = Sidebar.panels.find(p => Utils.isTabsPanel(p))
   if (!lastPanel) return Logs.err('Cannot load tabs: No tabs panels')
 
-  // Find the most appropriate cache data
-  if (storage.tabsDataCache && !sessionOnly) {
+  // Chromium claims caches in the background, with all live windows in view.
+  if (!sessionOnly) {
     if (Info.isChromium && isWindowTabsLocked) {
-      // This cache was created for these exact native tabs, even if URLs are pending.
       tabsCache = Object.fromEntries(isWindowTabsLocked.cache.map(tab => [tab.id, tab]))
-    } else if (Info.isChromium) {
-      if (!Windows.incognito) {
-        tabsCache = findChromiumTabCache(nativeTabs, storage.tabsDataCache, Windows.uniqWinId)?.tabs
+    } else if (Info.isChromium && !Windows.incognito) {
+      tabsCache = chromiumStartupCache ?? (await requestChromiumTabsCache())
+      if (nativeTabs.length === 1 && isChromiumStartupTab(nativeTabs[0])) {
+        chromiumStartupTabId = nativeTabs[0].id
+      } else if (
+        !tabsCache &&
+        (!nativeTabs.length || nativeTabs.some(tab => !tab.url && !tab.pendingUrl))
+      ) {
+        // A late window with incomplete URLs can claim its cache on a later save.
+        chromiumStartupTabId ??= D.NOID
       }
-    } else {
+    } else if (storage.tabsDataCache) {
       tabsCache = findCachedData(nativeTabs, storage.tabsDataCache)
     }
   }
@@ -415,6 +427,13 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
       tabsSessionData = []
     }
 
+    // Chrome's late-restored tabs may already have provisional session metadata
+    // from onCreated. Use the newly claimed cache for those matched tabs.
+    if (tabsCache && tabsCache === chromiumStartupCache) {
+      tabsSessionData = tabsSessionData.map((data, i) =>
+        tabsCache[nativeTabs[i].id] ? undefined : data
+      )
+    }
     tabs = tabsCache
       ? restoreTabsFromCache(nativeTabs, tabsCache, lastPanel, tabsSessionData)
       : restoreTabsFromSessionData([...nativeTabs], tabsSessionData, lastPanel)
@@ -423,6 +442,7 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
   // dbgTabs('Tabs.restoreTabsState: Restored:', tabs)
 
   tabs = await restoreTabPanelsContent(tabs)
+  chromiumStartupCache = undefined
 
   list = tabs
   Sidebar.recalcTabsPanels()
@@ -763,6 +783,17 @@ function findCachedData(
   return result
 }
 
+function requestChromiumTabsCache(startupTabId?: ID) {
+  const request =
+    startupTabId === undefined
+      ? IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId)
+      : IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId, startupTabId)
+  return request.catch(err => {
+    Logs.warn('Tabs: Cannot get Chromium window cache:', err)
+    return undefined
+  })
+}
+
 /**
  * Save tabs data
  */
@@ -773,8 +804,25 @@ export function cacheTabsData(delay = 300): void {
   if (Windows.incognito) return
 
   if (cacheTabsDataTimeout) clearTimeout(cacheTabsDataTimeout)
-  cacheTabsDataTimeout = setTimeout(() => {
+  cacheTabsDataTimeout = setTimeout(async () => {
     if (Tabs.tabsReinitializing) return
+    if (
+      Info.isChromium &&
+      chromiumStartupTabId !== undefined &&
+      !(Tabs.list.length === 1 && isChromiumStartupTab(Tabs.list[0]))
+    ) {
+      if (checkingChromiumStartupRestore) return
+      checkingChromiumStartupRestore = true
+      const recovered = await requestChromiumTabsCache(chromiumStartupTabId)
+      checkingChromiumStartupRestore = false
+      if (!Tabs.ready || Tabs.tabsReinitializing) return
+      if (recovered) {
+        chromiumStartupTabId = undefined
+        chromiumStartupCache = recovered
+        Tabs.reinitTabs(0)
+        return
+      }
+    }
     // Logs.info('Tabs.cacheTabsData: Caching...')
 
     const data = []
@@ -2943,14 +2991,16 @@ export function updateTooltip(tabId: ID) {
   tab.reactive.tooltip = Settings.state.previewTabs ? '' : getTooltip(tab)
 }
 export function getTooltip(tab: T.Tab): string {
+  const deferred = Utils.getDeferredTabInfo(tab.url) ?? Utils.getDeferredTabInfo(tab.pendingUrl)
+  const url = deferred?.url ?? tab.url
   let decodedUrl
   try {
-    decodedUrl = decodeURI(tab.url)
+    decodedUrl = decodeURI(url)
   } catch (err) {
-    decodedUrl = tab.url
+    decodedUrl = url
   }
 
-  let str = `${tab.title}`
+  let str = deferred ? deferred.title || deferred.url : `${tab.title}`
   if (Settings.state.tabsUrlInTooltip === 'full') {
     str += `\n---\n${decodedUrl}`
   } else if (Settings.state.tabsUrlInTooltip === 'stripped') {

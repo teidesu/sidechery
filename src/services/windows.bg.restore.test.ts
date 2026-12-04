@@ -105,6 +105,18 @@ describe('creating snapshot windows', () => {
     expect(create.mock.calls[2][0]).not.toHaveProperty('discarded')
   })
 
+  test('opens targets directly in Chromium spanning-mode private snapshot windows', async () => {
+    await expect(createWithTabs(items().slice(0, 3), { incognito: true }, true)).resolves.toBe(true)
+    const options = create.mock.calls.map(([conf]) => conf)
+    expect(options.map(conf => conf.url)).toEqual([
+      activeUrl,
+      childUrl,
+      'https://example.com/pinned',
+    ])
+    expect(options[0].active).toBe(true)
+    expect(Tabs.cacheTabsData).not.toHaveBeenCalled()
+  })
+
   test('does not defer ordinary Chromium window creation', async () => {
     await createWithTabs(items())
     expect(create.mock.calls[1][0].url).toBe(childUrl)

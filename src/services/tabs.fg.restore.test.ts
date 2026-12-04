@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { NOID } from 'src/defaults'
+import { DEFAULT_CONTAINER_ID, NOID } from 'src/defaults'
+import { createGroupUrl, createPlaceholderUrl } from 'src/utils'
 import { MTab } from 'src/defaults/mocks.tabs.fg'
 import * as Tabs from 'src/services/tabs.fg'
 import * as Sidebar from 'src/services/sidebar.fg'
@@ -79,6 +80,29 @@ describe('Tabs.restoreTab()', () => {
       expect(restored[0].folded).toBe(true)
     } finally {
       Sidebar.setPanelsById({})
+    }
+  })
+
+  test('keeps a group bound to a pinned tab with a deferred target URL', () => {
+    const target = 'https://example.com/pinned'
+    const pinned = new MTab({
+      id: 10,
+      pinned: true,
+      cookieStoreId: DEFAULT_CONTAINER_ID,
+      url: '',
+      pendingUrl: createPlaceholderUrl({ url: target, deferred: true }),
+    })
+    const url = createGroupUrl('Group', target, DEFAULT_CONTAINER_ID)
+    const group = new MTab({ id: 11, url })
+    const update = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('browser', { ...browser, tabs: { ...browser.tabs, update } })
+    try {
+      Tabs.linkGroupWithPinnedTab(group, [pinned, group])
+      expect(pinned.relGroupId).toBe(group.id)
+      expect(group.url).toBe(url)
+      expect(update).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 
