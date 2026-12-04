@@ -18,6 +18,42 @@ export function isChromiumStartupTab(tab?: Readonly<NativeTab>): boolean {
   return !url || url === 'about:blank' || url === 'about:newtab' || url === 'chrome://newtab/'
 }
 
+export function chromiumRestoreCandidates<T extends Readonly<NativeTab>>(
+  tabs: readonly T[],
+  startupTabId: ID
+): T[] | undefined {
+  const shell = tabs.find(tab => tab.id === startupTabId)
+  // Typing into the original New Tab is normal browsing, not a restored tab.
+  if (shell && !isChromiumStartupTab(shell)) return
+  return tabs.filter(tab => tab !== shell)
+}
+
+const CHROMIUM_RESTORE_TIMEOUT = 60_000
+const CHROMIUM_RESTORE_RETRIES = 3
+
+// Return false when the startup watch is over, undefined while unchanged, or
+// the shell ID (NOID for an incomplete window without a shell) to retry.
+export function watchChromiumCache(tabs: readonly Readonly<NativeTab>[], now = Date.now()) {
+  const startupTabId = tabs.length === 1 && isChromiumStartupTab(tabs[0]) ? tabs[0].id : NOID
+  const expires = now + CHROMIUM_RESTORE_TIMEOUT
+  let remaining = CHROMIUM_RESTORE_RETRIES
+  const key = (tabs: readonly Readonly<NativeTab>[]) =>
+    JSON.stringify(tabs.map(tab => JSON.stringify([tab.id, tab.pendingUrl || tab.url])).sort())
+  let previous = key(chromiumRestoreCandidates(tabs, startupTabId) ?? [])
+
+  return (current: readonly Readonly<NativeTab>[], at = Date.now()): ID | false | undefined => {
+    if (!remaining || at >= expires) return false
+    const candidates = chromiumRestoreCandidates(current, startupTabId)
+    if (!candidates) return false
+    if (!candidates.length || candidates.some(tab => !tab.url && !tab.pendingUrl)) return
+    const next = key(candidates)
+    if (next === previous) return
+    previous = next
+    remaining--
+    return startupTabId
+  }
+}
+
 function groupIndexes(keys: (string | undefined)[]) {
   const groups = new Map<string, number[]>()
   keys.forEach((key, index) => {

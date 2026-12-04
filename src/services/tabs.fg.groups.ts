@@ -165,13 +165,16 @@ function getPinInfo(groupUrl: string): T.GroupPin | undefined {
   if (!pinValue) return
 
   const [ctr, url] = pinValue.split('::')
-  const pinnedTab = Tabs.list.find(t => t.pinned && t.cookieStoreId === ctr && t.url === url)
-  if (pinnedTab) {
+  for (const tab of Tabs.list) {
+    if (!tab.pinned || tab.cookieStoreId !== ctr) continue
+    const deferred = Utils.getDeferredTabInfo(tab.url) ?? Utils.getDeferredTabInfo(tab.pendingUrl)
+    const targetUrl = deferred?.url ?? tab.url
+    if (targetUrl !== url) continue
     return {
-      id: pinnedTab.id,
-      title: pinnedTab.title,
-      url: pinnedTab.url,
-      favIconUrl: pinnedTab.favIconUrl ?? '',
+      id: tab.id,
+      title: deferred ? deferred.title || targetUrl : tab.title,
+      url: targetUrl,
+      favIconUrl: tab.favIconUrl ?? '',
     }
   }
 }

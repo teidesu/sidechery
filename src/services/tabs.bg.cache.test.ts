@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { createPlaceholderUrl } from 'src/utils'
+import { NOID } from 'src/defaults'
 import type { Stored, TabCache } from 'src/types'
 
 const mocks = vi.hoisted(() => ({
@@ -25,13 +26,16 @@ const newtab = 'chrome://newtab/'
 const oldCache: TabCache[] = [
   { id: 1, url: a, uniqWinId: 'previous-session', panelId: 'tree' },
   { id: 2, url: b, parentId: 1, panelId: 'tree', folded: true },
-  { id: 3, url: c },
+  { id: 3, url: c, parentId: 2, panelId: 'tree', customTitle: 'Late child' },
 ]
 const query = vi.fn()
 const getWindow = vi.fn()
+const getAllWindows = vi.fn()
+const onRemoved = { addListener: vi.fn() }
 let stored: Stored
 let Tabs: typeof import('src/services/tabs.bg')
 let sessionIds: Map<ID, ID>
+let sessionStorage: Record<string, ID[]>
 
 function native(windowId: ID, urls: string[]) {
   return urls.map((url, index) => ({
@@ -49,6 +53,7 @@ beforeEach(async () => {
   vi.useFakeTimers()
   stored = { tabsDataCache: [structuredClone(oldCache)] }
   sessionIds = new Map()
+  sessionStorage = {}
   mocks.getWindowValue.mockImplementation(async id => sessionIds.get(id))
   mocks.setWindowValue.mockImplementation(async (id, _, value) => {
     sessionIds.set(id, value)
@@ -58,11 +63,26 @@ beforeEach(async () => {
   })
   query.mockResolvedValue([])
   getWindow.mockImplementation(async id => ({ id }))
+  getAllWindows.mockResolvedValue([])
   vi.stubGlobal('browser', {
     ...browser,
-    storage: { local: { get: vi.fn(async () => structuredClone(stored)) } },
+    storage: {
+      local: { get: vi.fn(async () => structuredClone(stored)) },
+      session: {
+        get: vi.fn(async () => structuredClone(sessionStorage)),
+        set: vi.fn(async value => {
+          Object.assign(sessionStorage, value)
+        }),
+      },
+    },
     tabs: { query },
-    windows: { get: getWindow },
+    windows: {
+      get: getWindow,
+      getAll: getAllWindows,
+      onCreated: { addListener: vi.fn() },
+      onRemoved,
+      onFocusChanged: { addListener: vi.fn() },
+    },
   })
   Tabs = await import('src/services/tabs.bg')
 })
@@ -74,7 +94,7 @@ afterEach(() => {
 
 test('keeps unclaimed windows even when the only live window is a crash startup New Tab', async () => {
   query.mockResolvedValueOnce(native(1, [newtab]))
-  await expect(Tabs.getChromiumTabsCache(1, 'startup')).resolves.toBeUndefined()
+  await expect(Tabs.getChromiumTabsCache(1, 'startup')).resolves.toBeNull()
   const shell = [{ id: 100, url: newtab, uniqWinId: 'startup' }]
   Tabs.cacheTabsData(1, shell, 0)
   await vi.runAllTimersAsync()
@@ -165,4 +185,108 @@ test('does not claim a cache if the candidate window closed during lookup', asyn
   expect(Tabs.cacheByWin[1]).toBeUndefined()
   expect(mocks.set).not.toHaveBeenCalled()
   expect(stored.tabsDataCache).toEqual([oldCache])
+})
+
+test('does not claim history when the original Ctrl+N tab navigates to a saved URL', async () => {
+  stored.tabsDataCache = [[oldCache[0]]]
+  query.mockResolvedValueOnce(native(1, [newtab]))
+  await expect(Tabs.getChromiumTabsCache(1, 'new-window')).resolves.toBeNull()
+  query.mockResolvedValueOnce(native(1, [a]))
+  await expect(Tabs.getChromiumTabsCache(1, 'new-window', 100)).resolves.toBeUndefined()
+  expect(mocks.set).not.toHaveBeenCalled()
+  expect(stored.tabsDataCache).toEqual([[oldCache[0]]])
+})
+
+test('keeps a partial cache until the missing URL can restore its saved parent and panel', async () => {
+  query.mockResolvedValueOnce(native(1, [a, b, '']))
+  await expect(Tabs.getChromiumTabsCache(1, 'restoring')).resolves.toBeNull()
+  expect(Tabs.cacheByWin[1]).toBeUndefined()
+  expect(mocks.set).not.toHaveBeenCalled()
+
+  // A provisional sidebar save must not consume the earlier complete cache.
+  const provisional = [
+    { id: 100, url: a, uniqWinId: 'restoring' },
+    { id: 101, url: b },
+    { id: 102, url: '' },
+  ]
+  Tabs.cacheTabsData(1, provisional, 0)
+  await vi.runAllTimersAsync()
+  expect(stored.tabsDataCache).toEqual([provisional, oldCache])
+
+  query.mockResolvedValueOnce(native(1, [a, b, c]))
+  await expect(Tabs.getChromiumTabsCache(1, 'restoring', NOID)).resolves.toMatchObject({
+    101: { parentId: 100, panelId: 'tree' },
+    102: { parentId: 101, panelId: 'tree', customTitle: 'Late child' },
+  })
+  expect(stored.tabsDataCache).toHaveLength(1)
+})
+
+test('an early partial window cannot take the cache of a later complete window', async () => {
+  const rest = ['https://d.test/', 'https://e.test/', 'https://f.test/']
+  const earlyUrls = [a, b, ...rest]
+  const early = earlyUrls.map((url, i) => ({ id: 10 + i, url, panelId: 'early' }))
+  stored.tabsDataCache = [oldCache, early]
+  query.mockResolvedValueOnce(native(1, [a, b]))
+  await expect(Tabs.getChromiumTabsCache(1, 'early-window')).resolves.toBeNull()
+  expect(stored.tabsDataCache).toEqual([oldCache, early])
+
+  query.mockResolvedValueOnce([...native(1, [a, b]), ...native(2, [a, b, c])])
+  await expect(Tabs.getChromiumTabsCache(2, 'late-window')).resolves.toMatchObject({
+    200: { id: 200, panelId: 'tree' },
+  })
+  query.mockResolvedValueOnce([...native(1, earlyUrls), ...native(2, [a, b, c])])
+  await expect(Tabs.getChromiumTabsCache(1, 'early-window', NOID)).resolves.toMatchObject({
+    100: { id: 100, panelId: 'early' },
+  })
+})
+
+test('a close event in a cold worker removes the retained cache by session identity', async () => {
+  const open = [{ id: 9, url: b, uniqWinId: 'still-open' }]
+  stored.tabsDataCache = [oldCache, open]
+  sessionIds.set(1, 'previous-session')
+  getAllWindows.mockResolvedValue([{ id: 2, incognito: false }])
+  const Windows = await import('src/services/windows.bg')
+  expect(Windows.byId.size).toBe(0)
+  Windows.setupWindowsListeners()
+  const [close] = onRemoved.addListener.mock.calls[0]
+  close(1)
+  await vi.waitFor(() => expect(stored.tabsDataCache).toEqual([open]))
+  expect(mocks.getWindowValue).toHaveBeenCalledWith(1, 'uniqWinId')
+})
+
+test('the final close expires in this browser session but keeps the fallback across a real restart', async () => {
+  sessionIds.set(1, 'previous-session')
+  await Tabs.removeChromiumWindowCache(1)
+  expect(stored.tabsDataCache).toEqual([oldCache])
+  expect(mocks.set).not.toHaveBeenCalled()
+
+  vi.resetModules()
+  Tabs = await import('src/services/tabs.bg')
+  query.mockResolvedValue(native(2, [a, b, c]))
+  await expect(Tabs.getChromiumTabsCache(2, 'same-browser')).resolves.toBeUndefined()
+
+  sessionStorage = {}
+  vi.resetModules()
+  Tabs = await import('src/services/tabs.bg')
+  await expect(Tabs.getChromiumTabsCache(2, 'browser-restart')).resolves.toMatchObject({
+    200: { panelId: 'tree' },
+  })
+})
+
+test('caps the unmatched tail across worker lifetimes without dropping the fresh live cache', async () => {
+  const retained = Array.from({ length: 68 }, (_, i) => [
+    { id: i + 1, url: `https://historical-${i}.test/`, uniqWinId: `historical-${i}` },
+  ])
+  stored.tabsDataCache = retained
+  const first = [{ id: 1000, url: a, uniqWinId: 'first-live' }]
+  Tabs.cacheTabsData(10, first, 0)
+  await vi.runAllTimersAsync()
+  expect(stored.tabsDataCache).toEqual([first, ...retained.slice(0, 64)])
+
+  vi.resetModules()
+  Tabs = await import('src/services/tabs.bg')
+  const second = [{ id: 2000, url: b, uniqWinId: 'second-live' }]
+  Tabs.cacheTabsData(20, second, 0)
+  await vi.runAllTimersAsync()
+  expect(stored.tabsDataCache).toEqual([second, first, ...retained.slice(0, 63)])
 })

@@ -257,10 +257,16 @@ function onWindowCreated(nativeWin: browser.windows.Window): void {
 
 function onWindowRemoved(windowId: ID): void {
   const window = byId.get(windowId)
+  if (Info.isChromium && !window?.incognito) {
+    // The close event can wake the worker before its window model is populated.
+    Tabs.removeChromiumWindowCache(windowId).catch(err => {
+      Logs.warn('Cannot remove closed window cache:', err)
+    })
+  }
   if (!window) return
 
   byId.delete(windowId)
-  delete Tabs.cacheByWin[windowId]
+  if (!Info.isChromium) delete Tabs.cacheByWin[windowId]
 
   if (window.tabs) {
     for (const tab of window.tabs) {

@@ -18,7 +18,11 @@ import * as TabEvents from 'src/services/tabs-events'
 import * as ContextMenu from 'src/services/context-menu'
 import * as Info from 'src/services/info'
 import * as SessionValues from 'src/services/session-values'
-import { isChromiumStartupTab, matchChromiumWindowCaches } from 'src/services/tabs-cache'
+import {
+  chromiumRestoreCandidates,
+  isChromiumStartupTab,
+  matchChromiumWindowCaches,
+} from 'src/services/tabs-cache'
 import { DetachedTabsInfo } from 'src/services/tabs.fg.move'
 import { translate } from 'src/dict'
 
@@ -585,6 +589,8 @@ function onTabDetached(id: ID, info: browser.tabs.DetachInfo): void {
 
 // Keep unmatched entries from previous sessions until a live window claims them.
 // Serialize claims and writes so two sidebars never consume the same old cache.
+const MAX_RETAINED_CHROMIUM_WINDOWS = 64
+const CLOSED_CHROMIUM_CACHES = 'closedChromiumWindowCaches'
 let retainedChromiumCaches: T.TabCache[][] | undefined
 let chromiumCacheQueue = Promise.resolve()
 
@@ -597,10 +603,21 @@ function withChromiumCache<T>(action: () => Promise<T>): Promise<T> {
   return result
 }
 
+async function getClosedChromiumCacheIds(): Promise<ID[]> {
+  const session = await browser.storage.session?.get<Record<string, ID[]>>(CLOSED_CHROMIUM_CACHES)
+  return session?.[CLOSED_CHROMIUM_CACHES] ?? []
+}
+
 async function getRetainedChromiumCaches(): Promise<T.TabCache[][]> {
   if (!retainedChromiumCaches) {
-    const stored = await browser.storage.local.get<T.Stored>('tabsDataCache')
-    retainedChromiumCaches = stored.tabsDataCache ?? []
+    const [stored, closedIds] = await Promise.all([
+      browser.storage.local.get<T.Stored>('tabsDataCache'),
+      getClosedChromiumCacheIds(),
+    ])
+    const closed = new Set<ID | undefined>(closedIds)
+    retainedChromiumCaches = (stored.tabsDataCache ?? []).filter(
+      cache => !closed.has(cache[0]?.uniqWinId)
+    )
   }
   return retainedChromiumCaches
 }
@@ -608,16 +625,44 @@ async function getRetainedChromiumCaches(): Promise<T.TabCache[][]> {
 async function saveChromiumCaches(retained: T.TabCache[][], claimed?: T.TabCache[]) {
   const active = Object.values(Tabs.cacheByWin).filter(tabs => tabs.length)
   const activeIds = new Set(active.map(tabs => tabs[0].uniqWinId).filter(Boolean))
-  const keep = retained.filter(cache => cache !== claimed && !activeIds.has(cache[0]?.uniqWinId))
+  // The on-disk list keeps the saved live windows first; trim only the old tail.
+  const keep = retained
+    .filter(cache => cache.length && cache !== claimed && !activeIds.has(cache[0].uniqWinId))
+    .slice(0, MAX_RETAINED_CHROMIUM_WINDOWS)
   await Store.set({ tabsDataCache: [...active, ...keep] })
   retainedChromiumCaches = keep
 }
 
+export function removeChromiumWindowCache(windowId: ID): Promise<void> {
+  const cachedId = Tabs.cacheByWin[windowId]?.[0]?.uniqWinId
+  delete Tabs.cacheByWin[windowId]
+  return withChromiumCache(async () => {
+    const uniqWinId = cachedId ?? (await SessionValues.getWindowValue<ID>(windowId, 'uniqWinId'))
+    if (!uniqWinId || uniqWinId === D.NOID) return
+    const retained = await getRetainedChromiumCaches()
+    if (!cachedId && !retained.some(cache => cache[0]?.uniqWinId === uniqWinId)) return
+    const pending = retained.filter(cache => cache[0]?.uniqWinId !== uniqWinId)
+    const windows = await browser.windows.getAll({ windowTypes: ['normal'] })
+    if (windows.some(win => win.id !== windowId && !win.incognito)) {
+      await saveChromiumCaches(pending)
+      return
+    }
+    // The last close may be browser exit. Discard it within this browser session
+    // without removing the on-disk fallback needed after a real restart.
+    const ids = [uniqWinId, ...(await getClosedChromiumCacheIds()).filter(id => id !== uniqWinId)]
+    await browser.storage.session?.set({
+      [CLOSED_CHROMIUM_CACHES]: ids.slice(0, MAX_RETAINED_CHROMIUM_WINDOWS),
+    })
+    retainedChromiumCaches = pending
+  })
+}
+
+// null means the evidence is incomplete; no cache has been claimed.
 export function getChromiumTabsCache(
   windowId: ID,
   uniqWinId: ID,
   startupTabId?: ID
-): Promise<Record<ID, T.TabCache> | undefined> {
+): Promise<Record<ID, T.TabCache> | null | undefined> {
   const afterStartup = startupTabId !== undefined && startupTabId !== null
   return withChromiumCache(async () => {
     const retained = await getRetainedChromiumCaches()
@@ -632,13 +677,17 @@ export function getChromiumTabsCache(
       if (tabs) tabs.push(tab)
       else tabsByWindow.set(tab.windowId, [tab])
     }
+    const nativeTabs = tabsByWindow.get(windowId)
+    if (!nativeTabs?.length) return afterStartup ? undefined : null
+    if (afterStartup) {
+      const restored = chromiumRestoreCandidates(nativeTabs, startupTabId)
+      if (!restored?.length) return
+      tabsByWindow.set(windowId, restored)
+    }
     const candidates = await Promise.all(
       Array.from(tabsByWindow, async ([id, tabs]) => ({
         id,
-        // Ignore only the original startup shell, not New Tabs in the restored session.
-        tabs: tabs
-          .filter(tab => tab.id !== startupTabId || !isChromiumStartupTab(tab))
-          .sort((a, b) => a.index - b.index),
+        tabs: tabs.sort((a, b) => a.index - b.index),
         uniqWinId:
           id === windowId
             ? uniqWinId
@@ -660,13 +709,24 @@ export function getChromiumTabsCache(
       cache =>
         !owned.has(cache[0]?.uniqWinId) && (!afterStartup || cache[0]?.uniqWinId !== uniqWinId)
     )
+    if (!available.length) return
+    if (!afterStartup && live.tabs.length === 1 && isChromiumStartupTab(live.tabs[0])) {
+      // A New Tab alone cannot identify a window from a previous browser session.
+      if (!available.some(cache => cache[0]?.uniqWinId === uniqWinId)) return null
+    }
     const eligible = candidates.filter(
       win =>
         win.id === windowId ||
         (!Tabs.cacheByWin[win.id] && (!Tabs.ready || Windows.byId.has(win.id)))
     )
     const match = matchChromiumWindowCaches(eligible, available).get(windowId)
-    if (!match?.matches) return
+    if (!match?.matches) {
+      if (live.tabs.some(tab => !tab.url && !tab.pendingUrl)) return null
+      return
+    }
+    // A weak cross-session match is only a hint. Don't apply or consume it:
+    // more tabs in this window or an entirely different window can arrive next.
+    if (match.rank === 0 || match.matches < match.cache.length) return null
 
     // Store live IDs and the current session identity so the claim survives an
     // MV3 worker restart. Other windows cannot take this cache while it's owned.

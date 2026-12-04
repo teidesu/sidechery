@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'vitest'
 import { createGroupUrl, createPlaceholderUrl } from 'src/utils'
-import { findChromiumTabCache, matchChromiumWindowCaches } from 'src/services/tabs-cache'
+import {
+  findChromiumTabCache,
+  matchChromiumWindowCaches,
+  watchChromiumCache,
+} from 'src/services/tabs-cache'
 import type { NativeTab, TabCache } from 'src/types'
 
 function tab(id: ID, url?: string, props?: Partial<NativeTab>): NativeTab {
@@ -110,5 +114,32 @@ describe('Chromium restart cache', () => {
       6: cache[2],
     })
     expect(findChromiumTabCache([tab(4, root), tab(6, child)], [cache])).toBeUndefined()
+  })
+})
+
+describe('Chromium startup cache watch', () => {
+  const shell = tab(1, 'chrome://newtab/')
+
+  test('ends on normal navigation of the original shell without requesting a retry', () => {
+    const check = watchChromiumCache([shell], 0)
+    expect(check([shell], 500)).toBeUndefined()
+    expect(check([tab(1, root)], 600)).toBe(false)
+  })
+
+  test('retries only on new or newly resolved tabs and bounds the number of attempts', () => {
+    const check = watchChromiumCache([shell], 0)
+    expect(check([shell, tab(2)], 500)).toBeUndefined()
+    expect(check([tab(2), shell], 700)).toBeUndefined()
+    expect(check([shell, tab(2, root)], 800)).toBe(1)
+    expect(check([shell, tab(2, root), tab(3, child)], 900)).toBe(1)
+    expect(check([shell, tab(2, root), tab(3, child), tab(4, other)], 1000)).toBe(1)
+    expect(check([shell, tab(2, root), tab(3, child), tab(4, other), tab(5, child)], 1100)).toBe(
+      false
+    )
+  })
+
+  test('does not retry an expired startup watch', () => {
+    const check = watchChromiumCache([shell], 0)
+    expect(check([shell, tab(2, root)], 60_000)).toBe(false)
   })
 })

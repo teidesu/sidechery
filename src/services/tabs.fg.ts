@@ -22,7 +22,7 @@ import * as Preview from 'src/services/tabs.fg.preview'
 import * as SessionValues from 'src/services/session-values'
 import * as TabsApi from 'src/services/tabs-api'
 import * as Info from 'src/services/info'
-import { isChromiumStartupTab } from 'src/services/tabs-cache'
+import { watchChromiumCache } from 'src/services/tabs-cache'
 
 import * as Tabs from 'src/services/tabs.fg'
 
@@ -330,12 +330,16 @@ export function reloadInShadowMode() {
 //   Logs.info(msg, '\n' + dbg.join('\n'))
 // }
 
-let chromiumStartupTabId: ID | undefined
+let chromiumCacheWatch: ReturnType<typeof watchChromiumCache> | undefined
+let chromiumCacheChecked = false
 let checkingChromiumStartupRestore = false
 let chromiumStartupCache: Record<ID, T.TabCache> | undefined
 
 async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Promise<void> {
-  if (!Sidebar.hasTabs) return
+  if (!Sidebar.hasTabs) {
+    chromiumStartupCache = undefined
+    return
+  }
 
   const ts = performance.now()
   Logs.info('Tabs.restoreTabsState')
@@ -354,6 +358,9 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
     Logs.info('Tabs.restoreTabsState: window tabs are locked (still opening?)')
     throw Err.TabsLocked
   }
+
+  const startupCache = chromiumStartupCache
+  chromiumStartupCache = undefined
 
   // Clear deferredEventHandling
   deferredEventHandling = []
@@ -394,16 +401,11 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
     if (Info.isChromium && isWindowTabsLocked) {
       tabsCache = Object.fromEntries(isWindowTabsLocked.cache.map(tab => [tab.id, tab]))
     } else if (Info.isChromium && !Windows.incognito) {
-      tabsCache = chromiumStartupCache ?? (await requestChromiumTabsCache())
-      if (nativeTabs.length === 1 && isChromiumStartupTab(nativeTabs[0])) {
-        chromiumStartupTabId = nativeTabs[0].id
-      } else if (
-        !tabsCache &&
-        (!nativeTabs.length || nativeTabs.some(tab => !tab.url && !tab.pendingUrl))
-      ) {
-        // A late window with incomplete URLs can claim its cache on a later save.
-        chromiumStartupTabId ??= D.NOID
-      }
+      const result = startupCache ?? (await requestChromiumTabsCache())
+      if (!chromiumCacheChecked && result === null)
+        chromiumCacheWatch = watchChromiumCache(nativeTabs)
+      chromiumCacheChecked = true
+      tabsCache = result ?? undefined
     } else if (storage.tabsDataCache) {
       tabsCache = findCachedData(nativeTabs, storage.tabsDataCache)
     }
@@ -429,7 +431,7 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
 
     // Chrome's late-restored tabs may already have provisional session metadata
     // from onCreated. Use the newly claimed cache for those matched tabs.
-    if (tabsCache && tabsCache === chromiumStartupCache) {
+    if (tabsCache && tabsCache === startupCache) {
       tabsSessionData = tabsSessionData.map((data, i) =>
         tabsCache[nativeTabs[i].id] ? undefined : data
       )
@@ -442,7 +444,6 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
   // dbgTabs('Tabs.restoreTabsState: Restored:', tabs)
 
   tabs = await restoreTabPanelsContent(tabs)
-  chromiumStartupCache = undefined
 
   list = tabs
   Sidebar.recalcTabsPanels()
@@ -806,21 +807,22 @@ export function cacheTabsData(delay = 300): void {
   if (cacheTabsDataTimeout) clearTimeout(cacheTabsDataTimeout)
   cacheTabsDataTimeout = setTimeout(async () => {
     if (Tabs.tabsReinitializing) return
-    if (
-      Info.isChromium &&
-      chromiumStartupTabId !== undefined &&
-      !(Tabs.list.length === 1 && isChromiumStartupTab(Tabs.list[0]))
-    ) {
+    if (Info.isChromium && chromiumCacheWatch) {
       if (checkingChromiumStartupRestore) return
-      checkingChromiumStartupRestore = true
-      const recovered = await requestChromiumTabsCache(chromiumStartupTabId)
-      checkingChromiumStartupRestore = false
-      if (!Tabs.ready || Tabs.tabsReinitializing) return
-      if (recovered) {
-        chromiumStartupTabId = undefined
-        chromiumStartupCache = recovered
-        Tabs.reinitTabs(0)
-        return
+      const retry = chromiumCacheWatch(Tabs.list)
+      if (retry === false) chromiumCacheWatch = undefined
+      else if (retry !== undefined) {
+        checkingChromiumStartupRestore = true
+        const recovered = await requestChromiumTabsCache(retry)
+        checkingChromiumStartupRestore = false
+        if (recovered !== null) chromiumCacheWatch = undefined
+        if (!Tabs.ready || Tabs.tabsReinitializing) return
+        if (recovered) {
+          chromiumStartupCache = recovered
+          Tabs.reinitTabs(0)
+          return
+        }
+        if (recovered === null) Tabs.cacheTabsData()
       }
     }
     // Logs.info('Tabs.cacheTabsData: Caching...')

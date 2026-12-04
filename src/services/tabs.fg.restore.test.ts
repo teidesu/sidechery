@@ -4,6 +4,7 @@ import { createGroupUrl, createPlaceholderUrl } from 'src/utils'
 import { MTab } from 'src/defaults/mocks.tabs.fg'
 import * as Tabs from 'src/services/tabs.fg'
 import * as Sidebar from 'src/services/sidebar.fg'
+import * as Favicons from 'src/services/favicons.fg'
 import { findChromiumTabCache } from 'src/services/tabs-cache'
 import type { TabCache } from 'src/types'
 
@@ -103,6 +104,32 @@ describe('Tabs.restoreTab()', () => {
       expect(update).not.toHaveBeenCalled()
     } finally {
       vi.unstubAllGlobals()
+    }
+  })
+
+  test('reports the real pinned-tab title and URL to a restored group page', async () => {
+    vi.spyOn(Tabs, 'waitForTabsReady').mockResolvedValue(undefined)
+    vi.spyOn(Favicons, 'waitForFaviconsReady').mockResolvedValue(undefined)
+    const target = 'https://example.com/pin'
+    const pinned = new MTab({
+      id: 10,
+      pinned: true,
+      cookieStoreId: DEFAULT_CONTAINER_ID,
+      url: createPlaceholderUrl({ url: target, title: 'Pinned page', deferred: true }),
+    })
+    const group = new MTab({
+      id: 11,
+      index: 1,
+      url: createGroupUrl('Group', target, DEFAULT_CONTAINER_ID),
+    })
+    Tabs.setById({ 10: pinned, 11: group })
+    Tabs.setList([pinned, group])
+    try {
+      await expect(Tabs.getGroupInfo(group.id)).resolves.toMatchObject({
+        pin: { id: pinned.id, title: 'Pinned page', url: target },
+      })
+    } finally {
+      Tabs.setList([])
     }
   })
 
