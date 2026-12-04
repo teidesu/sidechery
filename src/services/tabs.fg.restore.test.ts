@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { NOID } from 'src/defaults'
 import { MTab } from 'src/defaults/mocks.tabs.fg'
 import * as Tabs from 'src/services/tabs.fg'
+import * as Sidebar from 'src/services/sidebar.fg'
+import { findChromiumTabCache } from 'src/services/tabs-cache'
 import type { TabCache } from 'src/types'
 
 const browserFamily = vi.hoisted(() => ({ firefox: false }))
@@ -44,6 +46,40 @@ describe('Tabs.restoreTab()', () => {
       parentId: 99,
     })
     expect(tab.parentId).toBe(3)
+  })
+
+  test('keeps native tabs and remaps a partial Chrome restart tree into its saved panel', () => {
+    const fallback = Sidebar.createTabsPanel({ id: 'fallback' })
+    const tree = Sidebar.createTabsPanel({ id: 'tree' })
+    Sidebar.setPanelsById({ [fallback.id]: fallback, [tree.id]: tree })
+    try {
+      const rootUrl = 'https://example.com/root'
+      const childUrl = 'https://example.com/child'
+      const nativeTabs = [
+        new MTab({ id: 10, index: 0, url: undefined, pendingUrl: rootUrl }),
+        new MTab({ id: 11, index: 1, url: childUrl }),
+        new MTab({ id: 12, index: 2, url: 'chrome://newtab/' }),
+      ]
+      const cache: TabCache[] = [
+        { id: 1, url: rootUrl, panelId: tree.id, folded: true },
+        { id: 2, url: childUrl, parentId: 1, panelId: tree.id },
+        { id: 3, url: 'https://not-restored.example/' },
+      ]
+      const match = findChromiumTabCache(nativeTabs, [cache])
+      const restored = Tabs.TESTING.restoreTabsFromCache(nativeTabs, match?.tabs ?? {}, fallback, [
+        undefined,
+        undefined,
+        { id: 12, parentId: NOID, panelId: fallback.id, folded: false },
+      ])
+      expect(restored.map(tab => [tab.id, tab.parentId, tab.panelId])).toEqual([
+        [10, NOID, tree.id],
+        [11, 10, tree.id],
+        [12, NOID, fallback.id],
+      ])
+      expect(restored[0].folded).toBe(true)
+    } finally {
+      Sidebar.setPanelsById({})
+    }
   })
 
   test('preserves the Firefox opener fallback', () => {

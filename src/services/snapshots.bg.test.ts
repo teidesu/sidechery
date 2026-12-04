@@ -6,6 +6,7 @@ import * as Snapshots from 'src/services/snapshots.bg'
 import * as Windows from 'src/services/windows.bg'
 import * as Store from 'src/services/storage.bg'
 import * as SidebarConf from 'src/services/sidebar-config'
+import { createPlaceholderUrl } from 'src/utils'
 
 const browserFamily = vi.hoisted(() => ({ firefox: false }))
 vi.mock('src/services/info', async importOriginal => ({
@@ -20,7 +21,10 @@ vi.mock('src/services/info', async importOriginal => ({
 vi.mock('src/services/tabs.bg', () => ({
   updateBgTabsTreeData: vi.fn().mockResolvedValue(undefined),
 }))
-vi.mock('src/services/windows.bg', () => ({ byId: new Map() }))
+vi.mock('src/services/windows.bg', () => ({
+  byId: new Map(),
+  createWithTabs: vi.fn().mockResolvedValue(true),
+}))
 vi.mock('src/services/storage.bg', () => ({ set: vi.fn().mockResolvedValue(undefined) }))
 
 describe('background snapshots', () => {
@@ -100,6 +104,28 @@ describe('background snapshots', () => {
       tabs: [{ id: 1, ...snapshot().tabs[0][0][0], cookieStoreId: DEFAULT_CONTAINER_ID }],
     } as BgWindow)
   }
+
+  test('requests deferred loading when restoring a saved window', async () => {
+    await Snapshots.openWindows(snapshot())
+    expect(Windows.createWithTabs).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ active: true, url: snapshot().tabs[0][0][0].url })],
+      { incognito: false },
+      true
+    )
+  })
+
+  test('saves the original URL and title of an unopened deferred tab', async () => {
+    addWindow()
+    const tab = Windows.byId.get(1)?.tabs?.[0]
+    if (!tab) throw new Error('Missing test tab')
+    const { url, title } = tab
+    tab.url = ''
+    tab.pendingUrl = createPlaceholderUrl({ url, title, deferred: true })
+    tab.title = ''
+
+    const result = await Snapshots.createSnapshot()
+    expect(result?.tabs[0][0][0]).toMatchObject({ url, title })
+  })
 
   test('uses a repeating Chrome alarm with the remaining interval', async () => {
     await Snapshots.scheduleSnapshots()

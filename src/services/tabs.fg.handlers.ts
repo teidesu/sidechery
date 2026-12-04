@@ -379,6 +379,8 @@ async function onTabCreated(nativeTab: NativeTab, attached?: boolean) {
   if (Tabs.ignoreTabsEvents) return
   if (Tabs.tabsReinitializing) return Tabs.reinitTabs()
   if (Tabs.byId[nativeTab.id]) {
+    // The startup query can already include a tab from a deferred creation event.
+    if (Info.isChromium) return
     Logs.warn('Tabs.onTabCreated: Already added', nativeTab.id)
     return Tabs.reinitTabs()
   }
