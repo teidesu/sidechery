@@ -105,7 +105,7 @@ test('keeps unclaimed windows even when the only live window is a crash startup 
 
   // Chrome restores in the shell after the user accepts the native prompt.
   query.mockResolvedValueOnce(native(1, [newtab, a, b, c]))
-  await expect(Tabs.getChromiumTabsCache(1, 'startup', 100)).resolves.toMatchObject({
+  await expect(Tabs.getChromiumTabsCache(1, 'startup', 100, false)).resolves.toMatchObject({
     101: { id: 101, panelId: 'tree', uniqWinId: 'startup' },
     102: { id: 102, parentId: 101, panelId: 'tree', folded: true },
   })
@@ -151,7 +151,7 @@ test('two concurrent sidebar reads cannot claim the same previous cache', async 
     Tabs.getChromiumTabsCache(1, 'partial'),
     Tabs.getChromiumTabsCache(2, 'full'),
   ])
-  expect(partial).toBeUndefined()
+  expect(partial).toBeNull()
   expect(full?.[200]).toMatchObject({ id: 200, panelId: 'tree' })
   expect(stored.tabsDataCache).toHaveLength(1)
   expect(stored.tabsDataCache?.[0][0]).toMatchObject({ id: 200, uniqWinId: 'full' })
@@ -159,7 +159,7 @@ test('two concurrent sidebar reads cannot claim the same previous cache', async 
   vi.resetModules()
   Tabs = await import('src/services/tabs.bg')
   sessionIds.set(2, 'full')
-  await expect(Tabs.getChromiumTabsCache(1, 'partial')).resolves.toBeUndefined()
+  await expect(Tabs.getChromiumTabsCache(1, 'partial', NOID, true)).resolves.toBeUndefined()
 })
 
 test('can retry a claim after persistence fails without consuming the old cache', async () => {
@@ -217,7 +217,7 @@ test('keeps a partial cache until the missing URL can restore its saved parent a
   expect(stored.tabsDataCache).toEqual([provisional, oldCache])
 
   query.mockResolvedValueOnce(native(1, [a, b, c]))
-  await expect(Tabs.getChromiumTabsCache(1, 'restoring', NOID)).resolves.toMatchObject({
+  await expect(Tabs.getChromiumTabsCache(1, 'restoring', NOID, false)).resolves.toMatchObject({
     101: { parentId: 100, panelId: 'tree' },
     102: { parentId: 101, panelId: 'tree', customTitle: 'Late child' },
   })
@@ -262,7 +262,7 @@ test('a cold worker marks closed caches and only a subsequent live save prunes d
   vi.resetModules()
   Tabs = await import('src/services/tabs.bg')
   query.mockResolvedValueOnce(native(3, [a, b, c]))
-  await expect(Tabs.getChromiumTabsCache(3, 'new-window')).resolves.toBeUndefined()
+  await expect(Tabs.getChromiumTabsCache(3, 'new-window', NOID, true)).resolves.toBeUndefined()
   query.mockResolvedValueOnce(native(2, [b]))
   await expect(Tabs.getChromiumTabsCache(2, 'live-window')).resolves.toMatchObject({
     200: { url: b },
@@ -349,6 +349,84 @@ test.each([
   })
   expect(result).not.toHaveProperty('103')
   if (urls.length === 2) expect(stored.tabsDataCache).toContainEqual(oldCache)
+})
+
+test.each([oldCache[0].uniqWinId, undefined])(
+  'does not reassign a retained partial backup in the same browser session (source ID: %s)',
+  async sourceId => {
+    stored.tabsDataCache = [[{ ...oldCache[0], uniqWinId: sourceId }, ...oldCache.slice(1)]]
+    query.mockResolvedValue(native(1, [a, b]))
+    await expect(Tabs.getChromiumTabsCache(1, 'partial', NOID, true)).resolves.toMatchObject({
+      101: { parentId: 100, panelId: 'tree' },
+    })
+    const backup = stored.tabsDataCache?.[1]
+    expect(backup?.map(tab => tab.url)).toEqual([a, b, c])
+    expect(Object.values(sessionStorage).flat()).toContain(backup?.[0].uniqWinId)
+
+    query.mockResolvedValue([...native(1, [a, b]), ...native(2, [a, b, c])])
+    sessionIds.set(1, 'partial')
+    await expect(Tabs.getChromiumTabsCache(2, 'second-window')).resolves.toBeUndefined()
+
+    vi.resetModules()
+    Tabs = await import('src/services/tabs.bg')
+    await expect(Tabs.getChromiumTabsCache(2, 'second-window', NOID, true)).resolves.toBeUndefined()
+    expect(stored.tabsDataCache).toContainEqual(backup)
+
+    sessionStorage = {}
+    query.mockResolvedValue(native(2, [a, b, c]))
+    vi.resetModules()
+    Tabs = await import('src/services/tabs.bg')
+    await expect(Tabs.getChromiumTabsCache(2, 'browser-restart')).resolves.toMatchObject({
+      202: { parentId: 201, panelId: 'tree', customTitle: 'Late child' },
+    })
+  }
+)
+
+test('a failed partial claim releases the source marker and can be retried', async () => {
+  query.mockResolvedValue(native(1, [a, b]))
+  mocks.set.mockRejectedValueOnce(new Error('Write failed'))
+  await expect(Tabs.getChromiumTabsCache(1, 'partial', NOID, true)).rejects.toThrow('Write failed')
+  expect(Object.values(sessionStorage).flat()).toEqual([])
+  expect(stored.tabsDataCache).toEqual([oldCache])
+  expect(Tabs.cacheByWin[1]).toBeUndefined()
+  await expect(Tabs.getChromiumTabsCache(1, 'partial', NOID, true)).resolves.toMatchObject({
+    101: { parentId: 100, panelId: 'tree' },
+  })
+})
+
+test.each([false, true])(
+  'watches a sub-threshold initial batch even without a New Tab shell (later batch: %s)',
+  async completes => {
+    const first = native(1, [a])
+    query.mockResolvedValue(first)
+    await expect(Tabs.getChromiumTabsCache(1, 'restoring')).resolves.toBeNull()
+    expect(mocks.set).not.toHaveBeenCalled()
+
+    const check = watchChromiumCache(first, 0)
+    const later = completes ? native(1, [a, b, c]) : first
+    const retry = check(later, completes ? 1000 : CHROMIUM_RESTORE_TIMEOUT)
+    if (!retry) throw Error('Expected a restore check')
+    query.mockResolvedValue(later)
+    const result = Tabs.getChromiumTabsCache(1, 'restoring', retry.startupTabId, retry.settled)
+    if (completes) {
+      await expect(result).resolves.toMatchObject({
+        101: { parentId: 100, panelId: 'tree' },
+        102: { parentId: 101, panelId: 'tree' },
+      })
+    } else {
+      await expect(result).resolves.toBeUndefined()
+      expect(mocks.set).not.toHaveBeenCalled()
+    }
+  }
+)
+
+test('rechecks the shell seen by the sidebar before the first background claim', async () => {
+  stored.tabsDataCache = [[oldCache[0]]]
+  query.mockResolvedValueOnce(native(1, [newtab])).mockResolvedValueOnce(native(1, [a]))
+  await expect(Tabs.getChromiumTabsCache(1, 'ordinary-window', 100)).resolves.toBeNull()
+  await expect(Tabs.getChromiumTabsCache(1, 'ordinary-window', 100)).resolves.toBeUndefined()
+  expect(stored.tabsDataCache).toEqual([[oldCache[0]]])
+  expect(mocks.set).not.toHaveBeenCalled()
 })
 
 test('does not settle a weak cache while another restoring window is competing for it', async () => {

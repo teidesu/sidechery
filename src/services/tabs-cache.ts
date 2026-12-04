@@ -31,21 +31,25 @@ export function chromiumRestoreCandidates<T extends Readonly<NativeTab>>(
 export const CHROMIUM_RESTORE_TIMEOUT = 60_000
 const CHROMIUM_RESTORE_RETRIES = 3
 
+export function getChromiumStartupTabId(tabs: readonly Readonly<NativeTab>[]): ID | undefined {
+  if (tabs.length === 1 && isChromiumStartupTab(tabs[0])) return tabs[0].id
+}
+
 // Return false to cancel, undefined to keep observing, or a request for another
 // match. The deadline permits one settled check even when the tab list is quiet.
 export function watchChromiumCache(tabs: readonly Readonly<NativeTab>[], now = Date.now()) {
-  const startupTabId = tabs.length === 1 && isChromiumStartupTab(tabs[0]) ? tabs[0].id : NOID
+  const startupTabId = getChromiumStartupTabId(tabs) ?? NOID
   const expires = now + CHROMIUM_RESTORE_TIMEOUT
   let remaining = CHROMIUM_RESTORE_RETRIES
   const key = (tabs: readonly Readonly<NativeTab>[]) =>
     JSON.stringify(tabs.map(tab => JSON.stringify([tab.id, tab.pendingUrl || tab.url])).sort())
   let previous = key(chromiumRestoreCandidates(tabs, startupTabId) ?? [])
 
-  return (current: readonly Readonly<NativeTab>[], at = Date.now()) => {
+  return (current: readonly Readonly<NativeTab>[], at = Date.now(), expired = false) => {
     const candidates = chromiumRestoreCandidates(current, startupTabId)
     if (!candidates) return false
     const complete = candidates.length && candidates.every(tab => tab.url || tab.pendingUrl)
-    if (at >= expires) {
+    if (expired || at >= expires) {
       if (!complete || (startupTabId !== NOID && remaining === CHROMIUM_RESTORE_RETRIES))
         return false
       return { startupTabId, settled: true }

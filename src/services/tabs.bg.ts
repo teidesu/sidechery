@@ -593,6 +593,7 @@ function onTabDetached(id: ID, info: browser.tabs.DetachInfo): void {
 // Serialize claims and writes so two sidebars never consume the same old cache.
 const MAX_RETAINED_CHROMIUM_WINDOWS = 64
 const CLOSED_CHROMIUM_CACHES = 'closedChromiumWindowCaches'
+const CLAIMED_CHROMIUM_CACHES = 'claimedChromiumWindowCaches'
 let retainedChromiumCaches: T.TabCache[][] | undefined
 let chromiumCacheQueue = Promise.resolve()
 let chromiumCacheCloseRevision = 0
@@ -606,16 +607,16 @@ function withChromiumCache<T>(action: () => Promise<T>): Promise<T> {
   return result
 }
 
-async function getClosedChromiumCacheIds(): Promise<ID[]> {
-  const session = await browser.storage.session?.get<Record<string, ID[]>>(CLOSED_CHROMIUM_CACHES)
-  return session?.[CLOSED_CHROMIUM_CACHES] ?? []
+async function getChromiumCacheIds(key: string): Promise<ID[]> {
+  const session = await browser.storage.session?.get<Record<string, ID[]>>(key)
+  return session?.[key] ?? []
 }
 
 async function getRetainedChromiumCaches(): Promise<T.TabCache[][]> {
   if (!retainedChromiumCaches) {
     const [stored, closedIds] = await Promise.all([
       browser.storage.local.get<T.Stored>('tabsDataCache'),
-      getClosedChromiumCacheIds(),
+      getChromiumCacheIds(CLOSED_CHROMIUM_CACHES),
     ])
     const closed = new Set<ID | undefined>(closedIds)
     retainedChromiumCaches = (stored.tabsDataCache ?? []).filter(
@@ -652,7 +653,10 @@ export function removeChromiumWindowCache(windowId: ID): Promise<void> {
     // Quit closes windows one at a time. Hide each close from this session,
     // but leave disk recovery intact until a surviving window saves again.
     retainedChromiumCaches = retained.filter(cache => cache[0]?.uniqWinId !== uniqWinId)
-    const ids = [uniqWinId, ...(await getClosedChromiumCacheIds()).filter(id => id !== uniqWinId)]
+    const ids = [
+      uniqWinId,
+      ...(await getChromiumCacheIds(CLOSED_CHROMIUM_CACHES)).filter(id => id !== uniqWinId),
+    ]
     await browser.storage.session?.set({
       [CLOSED_CHROMIUM_CACHES]: ids.slice(0, MAX_RETAINED_CHROMIUM_WINDOWS),
     })
@@ -664,16 +668,18 @@ export function getChromiumTabsCache(
   windowId: ID,
   uniqWinId: ID,
   startupTabId?: ID,
-  settled = false
+  settled?: boolean
 ): Promise<Record<ID, T.TabCache> | null | undefined> {
-  const afterStartup = startupTabId !== undefined && startupTabId !== null
-  const stable = afterStartup && settled
+  // Only watch retries carry a settled flag; the first request may already know the shell ID.
+  const retry = settled !== undefined
+  const hasShell = startupTabId !== undefined && startupTabId !== null && startupTabId !== D.NOID
   return withChromiumCache(async () => {
     const closeRevision = chromiumCacheCloseRevision
     const retained = await getRetainedChromiumCaches()
     const previous = Tabs.cacheByWin[windowId]
-    if (previous && !afterStartup) return Object.fromEntries(previous.map(tab => [tab.id, tab]))
-    if (!retained.length) return
+    if (previous && !retry && !hasShell)
+      return Object.fromEntries(previous.map(tab => [tab.id, tab]))
+    if (!retained.length && (!previous || retry)) return
 
     const tabsByWindow = new Map<ID, T.NativeTab[]>()
     for (const tab of await browser.tabs.query({})) {
@@ -683,10 +689,11 @@ export function getChromiumTabsCache(
       else tabsByWindow.set(tab.windowId, [tab])
     }
     const nativeTabs = tabsByWindow.get(windowId)
-    if (!nativeTabs?.length) return afterStartup ? undefined : null
-    if (afterStartup) {
+    if (!nativeTabs?.length) return retry || hasShell ? undefined : null
+    if (hasShell) {
       const restored = chromiumRestoreCandidates(nativeTabs, startupTabId)
-      if (!restored?.length) return
+      if (!restored) return
+      if (!restored.length) return settled ? undefined : null
       tabsByWindow.set(windowId, restored)
     }
     const candidates = await Promise.all(
@@ -704,7 +711,10 @@ export function getChromiumTabsCache(
     if (!(await browser.windows.get(windowId, { populate: false }).catch(() => undefined))) return
     if (Tabs.cacheByWin[windowId] !== previous || (Tabs.ready && !Windows.byId.has(windowId)))
       return
+    if (previous && !retry) return Object.fromEntries(previous.map(tab => [tab.id, tab]))
 
+    const claimedIds = await getChromiumCacheIds(CLAIMED_CHROMIUM_CACHES)
+    const claimedSources = new Set<ID | undefined>(claimedIds)
     const owned = new Set(
       Object.values(Tabs.cacheByWin)
         .map(cache => cache[0]?.uniqWinId)
@@ -712,10 +722,12 @@ export function getChromiumTabsCache(
     )
     const available = retained.filter(
       cache =>
-        !owned.has(cache[0]?.uniqWinId) && (!afterStartup || cache[0]?.uniqWinId !== uniqWinId)
+        !owned.has(cache[0]?.uniqWinId) &&
+        !claimedSources.has(cache[0]?.uniqWinId) &&
+        (!retry || cache[0]?.uniqWinId !== uniqWinId)
     )
     if (!available.length) return
-    if (!afterStartup && live.tabs.length === 1 && isChromiumStartupTab(live.tabs[0])) {
+    if (!retry && !hasShell && live.tabs.length === 1 && isChromiumStartupTab(live.tabs[0])) {
       // A New Tab alone cannot identify a window from a previous browser session.
       if (!available.some(cache => cache[0]?.uniqWinId === uniqWinId)) return null
     }
@@ -727,9 +739,9 @@ export function getChromiumTabsCache(
     const match = matchChromiumWindowCaches(eligible, available).get(windowId)
     if (!match?.matches) {
       if (
-        !stable &&
+        !settled &&
         (live.tabs.some(tab => !tab.url && !tab.pendingUrl) ||
-          (afterStartup && hasChromiumCacheOverlap(live.tabs, available)))
+          hasChromiumCacheOverlap(live.tabs, available))
       )
         return null
       return
@@ -737,7 +749,7 @@ export function getChromiumTabsCache(
     // Identity matches use native IDs and can safely omit tabs already closed.
     // For weaker cross-session matches, give later batches and windows a chance.
     if (match.rank === 0) {
-      if (!stable) return null
+      if (!settled) return null
       if (live.tabs.some(tab => !tab.url && !tab.pendingUrl)) return
       if (
         eligible.some(
@@ -751,7 +763,7 @@ export function getChromiumTabsCache(
 
     // An automatic claim is not a fresh sidebar save: preserve disk backups
     // marked by close events until the next ordinary save from a live window.
-    const closedIds = new Set<ID | undefined>(await getClosedChromiumCacheIds())
+    const closedIds = new Set<ID | undefined>(await getChromiumCacheIds(CLOSED_CHROMIUM_CACHES))
     let closedBackups: T.TabCache[][] = []
     if (closedIds.size) {
       const { tabsDataCache } = await browser.storage.local.get<T.Stored>('tabsDataCache')
@@ -776,18 +788,41 @@ export function getChromiumTabsCache(
       ]
     })
     claimed[0].uniqWinId = uniqWinId
-    Tabs.cacheByWin[windowId] = claimed
+    const keepBackup = match.rank === 0 && match.matches < match.cache.length
+    let keep = retained
+    let marked = false
+    let saved = false
     try {
-      // Keep the original weak-match backup if not all of its tabs survived.
-      const consumed =
-        match.rank === 0 && match.matches < match.cache.length ? undefined : match.cache
-      await saveChromiumCaches(retained, consumed, closedBackups)
-    } catch (err) {
-      if (Tabs.cacheByWin[windowId] === claimed) {
+      if (keepBackup) {
+        // Mark the original source, not the recipient's ID. The backup stays on
+        // disk for a browser restart but must not be claimed again this session.
+        let sourceId = match.cache[0].uniqWinId
+        if (!sourceId || sourceId === D.NOID) {
+          sourceId = Utils.uid()
+          const backup = [{ ...match.cache[0], uniqWinId: sourceId }, ...match.cache.slice(1)]
+          keep = retained.map(cache => (cache === match.cache ? backup : cache))
+        }
+        const retainedIds = new Set(keep.map(cache => cache[0]?.uniqWinId))
+        await browser.storage.session?.set({
+          [CLAIMED_CHROMIUM_CACHES]: [sourceId, ...claimedIds.filter(id => retainedIds.has(id))],
+        })
+        marked = true
+        if (closeRevision !== chromiumCacheCloseRevision || Tabs.cacheByWin[windowId] !== previous)
+          return
+      }
+      Tabs.cacheByWin[windowId] = claimed
+      await saveChromiumCaches(keep, keepBackup ? undefined : match.cache, closedBackups)
+      saved = true
+    } finally {
+      if (!saved && Tabs.cacheByWin[windowId] === claimed) {
         if (previous) Tabs.cacheByWin[windowId] = previous
         else delete Tabs.cacheByWin[windowId]
       }
-      throw err
+      if (!saved && marked) {
+        await browser.storage.session
+          ?.set({ [CLAIMED_CHROMIUM_CACHES]: claimedIds })
+          .catch(err => Logs.warn('Tabs: Cannot release Chromium cache claim:', err))
+      }
     }
     return Object.fromEntries(claimed.map(tab => [tab.id, tab]))
   })

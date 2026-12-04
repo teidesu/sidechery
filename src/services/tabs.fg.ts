@@ -22,7 +22,11 @@ import * as Preview from 'src/services/tabs.fg.preview'
 import * as SessionValues from 'src/services/session-values'
 import * as TabsApi from 'src/services/tabs-api'
 import * as Info from 'src/services/info'
-import { CHROMIUM_RESTORE_TIMEOUT, watchChromiumCache } from 'src/services/tabs-cache'
+import {
+  CHROMIUM_RESTORE_TIMEOUT,
+  getChromiumStartupTabId,
+  watchChromiumCache,
+} from 'src/services/tabs-cache'
 
 import * as Tabs from 'src/services/tabs.fg'
 
@@ -333,18 +337,23 @@ export function reloadInShadowMode() {
 
 let chromiumCacheWatch: ReturnType<typeof watchChromiumCache> | undefined
 let chromiumCacheWatchTimeout: number | undefined
+let chromiumCacheWatchExpired = false
 let chromiumCacheChecked = false
 let checkingChromiumStartupRestore = false
 let chromiumStartupCache: Record<ID, T.TabCache> | undefined
 
 function startChromiumCacheWatch(nativeTabs: T.NativeTab[]) {
   chromiumCacheWatch = watchChromiumCache(nativeTabs)
-  chromiumCacheWatchTimeout = setTimeout(() => Tabs.cacheTabsData(0), CHROMIUM_RESTORE_TIMEOUT)
+  chromiumCacheWatchTimeout = setTimeout(() => {
+    chromiumCacheWatchExpired = true
+    Tabs.cacheTabsData(0)
+  }, CHROMIUM_RESTORE_TIMEOUT)
 }
 
 function stopChromiumCacheWatch() {
   clearTimeout(chromiumCacheWatchTimeout)
   chromiumCacheWatch = undefined
+  chromiumCacheWatchExpired = false
 }
 
 async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Promise<void> {
@@ -380,15 +389,14 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
   if (!Tabs.listenersAreSet) Tabs.setupTabsListeners()
 
   const sessionOnly = src === LoadSrc.SessionOnly
+  const windowId = Info.isChromium ? Windows.id : browser.windows.WINDOW_ID_CURRENT
   const results = await Promise.allSettled([
-    browser.tabs.query({
-      windowId: Info.isChromium ? Windows.id : browser.windows.WINDOW_ID_CURRENT,
-    }),
+    browser.tabs.query({ windowId }),
     sessionOnly || Info.isChromium
       ? ({} as T.Stored)
       : browser.storage.local.get<T.Stored>('tabsDataCache'),
   ])
-  const nativeTabs = Utils.settledOr(results[0], [])
+  let nativeTabs = Utils.settledOr(results[0], [])
   const storage = Utils.settledOr(results[1], {})
   let tabsWasMoved = false
 
@@ -413,10 +421,18 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
     if (Info.isChromium && isWindowTabsLocked) {
       tabsCache = Object.fromEntries(isWindowTabsLocked.cache.map(tab => [tab.id, tab]))
     } else if (Info.isChromium && !Windows.incognito) {
-      const result = startupCache ?? (await requestChromiumTabsCache())
+      const shellId = getChromiumStartupTabId(nativeTabs)
+      const result = startupCache ?? (await requestChromiumTabsCache(shellId))
       if (!chromiumCacheChecked && result === null) startChromiumCacheWatch(nativeTabs)
       chromiumCacheChecked = true
       tabsCache = result ?? undefined
+      // The first restored batch can arrive between the sidebar and background queries.
+      if (!startupCache && shellId !== undefined && tabsCache) {
+        const ids = Object.keys(tabsCache)
+        if (ids.some(id => id !== String(shellId))) {
+          nativeTabs = await browser.tabs.query({ windowId }).catch(() => nativeTabs)
+        }
+      }
     } else if (storage.tabsDataCache) {
       tabsCache = findCachedData(nativeTabs, storage.tabsDataCache)
     }
@@ -795,11 +811,11 @@ function findCachedData(
   return result
 }
 
-function requestChromiumTabsCache(startupTabId?: ID, settled = false) {
-  const request =
-    startupTabId === undefined
-      ? IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId)
-      : IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId, startupTabId, settled)
+function requestChromiumTabsCache(startupTabId?: ID, settled?: boolean) {
+  const args: [startupTabId?: ID, settled?: boolean] = []
+  if (startupTabId !== undefined || settled !== undefined) args.push(startupTabId)
+  if (settled !== undefined) args.push(settled)
+  const request = IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId, ...args)
   return request.catch(err => {
     Logs.warn('Tabs: Cannot get Chromium window cache:', err)
     return undefined
@@ -820,7 +836,7 @@ export function cacheTabsData(delay = 300): void {
     if (Tabs.tabsReinitializing) return
     if (Info.isChromium && chromiumCacheWatch) {
       if (checkingChromiumStartupRestore) return
-      const retry = chromiumCacheWatch(Tabs.list)
+      const retry = chromiumCacheWatch(Tabs.list, undefined, chromiumCacheWatchExpired)
       if (retry === false) stopChromiumCacheWatch()
       else if (retry) {
         const watch = chromiumCacheWatch
@@ -829,7 +845,7 @@ export function cacheTabsData(delay = 300): void {
         checkingChromiumStartupRestore = false
         if (watch !== chromiumCacheWatch || !Tabs.ready || Tabs.tabsReinitializing) return
         if (recovered === null && !retry.settled) {
-          Tabs.cacheTabsData()
+          Tabs.cacheTabsData(chromiumCacheWatchExpired ? 0 : undefined)
           return
         }
         stopChromiumCacheWatch()
@@ -3141,6 +3157,7 @@ export function renderFaviconInto(
 }
 
 export const TESTING = {
+  restoreTabsState,
   restoreTab,
   restoreTabsFromCache,
   startChromiumCacheWatch,

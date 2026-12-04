@@ -135,37 +135,93 @@ describe('Tabs.restoreTab()', () => {
     }
   })
 
-  test('a pending crash batch keeps the real sidebar timer armed for a quiet final check', async () => {
-    vi.useFakeTimers()
-    vi.spyOn(Tabs, 'ready', 'get').mockReturnValue(true)
-    const request = vi.spyOn(IPC, 'bg').mockResolvedValueOnce(null).mockResolvedValue(undefined)
-    const shell = new MTab({ id: 40, url: 'chrome://newtab/' })
-    try {
-      Tabs.TESTING.startChromiumCacheWatch([shell])
-      Tabs.setList([shell, new MTab({ id: 41, url: 'https://example.com/restoring' })])
-      Tabs.cacheTabsData(0)
-      await vi.advanceTimersByTimeAsync(1)
-      expect(request.mock.calls).toEqual([
-        ['getChromiumTabsCache', Windows.id, Windows.uniqWinId, shell.id, false],
-      ])
-
-      // The first batch returned null; no tab event is needed to run the final check.
-      await vi.advanceTimersByTimeAsync(CHROMIUM_RESTORE_TIMEOUT)
-      expect(request.mock.calls[1]).toEqual([
-        'getChromiumTabsCache',
-        Windows.id,
-        Windows.uniqWinId,
-        shell.id,
-        true,
-      ])
-      expect(request.mock.calls[2]?.[0]).toBe('cacheTabsData')
-      expect(request).toHaveBeenCalledTimes(3)
-    } finally {
-      Tabs.cancelCachingTabsData()
-      Tabs.setList([])
-      vi.useRealTimers()
+  test.each([false, true])(
+    'the first lookup sends the shell ID and loads any newly restored batch (batch: %s)',
+    async hasBatch => {
+      const shell = new MTab({ id: 40, url: 'chrome://newtab/' })
+      const root = new MTab({ id: 41, index: 1, url: 'https://example.com/root' })
+      const child = new MTab({ id: 42, index: 2, url: 'https://example.com/child' })
+      const panel = Sidebar.createTabsPanel({ id: 'tree' })
+      const query = vi.fn().mockResolvedValueOnce([shell]).mockResolvedValue([shell, root, child])
+      vi.stubGlobal('browser', {
+        ...browser,
+        tabs: { ...browser.tabs, query, update: vi.fn().mockResolvedValue(undefined) },
+      })
+      const cache = {
+        41: { id: 41, url: root.url, panelId: panel.id },
+        42: { id: 42, url: child.url, parentId: 41, panelId: panel.id },
+      }
+      const request = vi.spyOn(IPC, 'bg').mockResolvedValue(hasBatch ? cache : undefined)
+      vi.spyOn(Tabs, 'listenersAreSet', 'get').mockReturnValue(true)
+      Sidebar.setPanels([panel])
+      Sidebar.setPanelsById({ [panel.id]: panel })
+      vi.spyOn(Sidebar, 'hasTabs', 'get').mockReturnValue(true)
+      try {
+        await Tabs.TESTING.restoreTabsState(undefined, true)
+        expect(query).toHaveBeenCalledWith({ windowId: Windows.id })
+        expect(request).toHaveBeenCalledWith(
+          'getChromiumTabsCache',
+          Windows.id,
+          Windows.uniqWinId,
+          40
+        )
+        expect(query).toHaveBeenCalledTimes(hasBatch ? 2 : 1)
+        expect(Tabs.list.map(tab => tab.id)).toEqual(hasBatch ? [40, 41, 42] : [40])
+        if (hasBatch) expect(Tabs.byId[42]).toMatchObject({ parentId: 41, panelId: panel.id })
+      } finally {
+        vi.unstubAllGlobals()
+        Tabs.setList([])
+        Sidebar.setPanels([])
+        Sidebar.setPanelsById({})
+      }
     }
-  })
+  )
+
+  test.each([false, true])(
+    'settles at the sidebar timer despite a slow wall clock (IPC in flight: %s)',
+    async inFlight => {
+      vi.useFakeTimers()
+      vi.spyOn(Date, 'now').mockReturnValue(1000)
+      vi.spyOn(Tabs, 'ready', 'get').mockReturnValue(true)
+      const first = Promise.withResolvers<null>()
+      if (!inFlight) first.resolve(null)
+      const request = vi
+        .spyOn(IPC, 'bg')
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValue(undefined)
+      const shell = new MTab({ id: 40, url: 'chrome://newtab/' })
+      try {
+        Tabs.TESTING.startChromiumCacheWatch([shell])
+        Tabs.setList([shell, new MTab({ id: 41, url: 'https://example.com/restoring' })])
+        Tabs.cacheTabsData(0)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(request.mock.calls).toEqual([
+          ['getChromiumTabsCache', Windows.id, Windows.uniqWinId, shell.id, false],
+        ])
+
+        // No tab event is needed for the final check, even if the early IPC is pending.
+        await vi.advanceTimersByTimeAsync(CHROMIUM_RESTORE_TIMEOUT)
+        if (inFlight) {
+          expect(request).toHaveBeenCalledTimes(1)
+          first.resolve(null)
+          await vi.advanceTimersByTimeAsync(1)
+        }
+        expect(request.mock.calls[1]).toEqual([
+          'getChromiumTabsCache',
+          Windows.id,
+          Windows.uniqWinId,
+          shell.id,
+          true,
+        ])
+        expect(request.mock.calls[2]?.[0]).toBe('cacheTabsData')
+        expect(request).toHaveBeenCalledTimes(3)
+      } finally {
+        Tabs.cancelCachingTabsData()
+        Tabs.setList([])
+        vi.useRealTimers()
+      }
+    }
+  )
 
   test('preserves the Firefox opener fallback', () => {
     browserFamily.firefox = true
