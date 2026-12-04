@@ -5,7 +5,9 @@ import { MTab } from 'src/defaults/mocks.tabs.fg'
 import * as Tabs from 'src/services/tabs.fg'
 import * as Sidebar from 'src/services/sidebar.fg'
 import * as Favicons from 'src/services/favicons.fg'
-import { findChromiumTabCache } from 'src/services/tabs-cache'
+import * as IPC from 'src/services/ipc'
+import * as Windows from 'src/services/windows.fg'
+import { CHROMIUM_RESTORE_TIMEOUT, findChromiumTabCache } from 'src/services/tabs-cache'
 import type { TabCache } from 'src/types'
 
 const browserFamily = vi.hoisted(() => ({ firefox: false }))
@@ -130,6 +132,38 @@ describe('Tabs.restoreTab()', () => {
       })
     } finally {
       Tabs.setList([])
+    }
+  })
+
+  test('a pending crash batch keeps the real sidebar timer armed for a quiet final check', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Tabs, 'ready', 'get').mockReturnValue(true)
+    const request = vi.spyOn(IPC, 'bg').mockResolvedValueOnce(null).mockResolvedValue(undefined)
+    const shell = new MTab({ id: 40, url: 'chrome://newtab/' })
+    try {
+      Tabs.TESTING.startChromiumCacheWatch([shell])
+      Tabs.setList([shell, new MTab({ id: 41, url: 'https://example.com/restoring' })])
+      Tabs.cacheTabsData(0)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(request.mock.calls).toEqual([
+        ['getChromiumTabsCache', Windows.id, Windows.uniqWinId, shell.id, false],
+      ])
+
+      // The first batch returned null; no tab event is needed to run the final check.
+      await vi.advanceTimersByTimeAsync(CHROMIUM_RESTORE_TIMEOUT)
+      expect(request.mock.calls[1]).toEqual([
+        'getChromiumTabsCache',
+        Windows.id,
+        Windows.uniqWinId,
+        shell.id,
+        true,
+      ])
+      expect(request.mock.calls[2]?.[0]).toBe('cacheTabsData')
+      expect(request).toHaveBeenCalledTimes(3)
+    } finally {
+      Tabs.cancelCachingTabsData()
+      Tabs.setList([])
+      vi.useRealTimers()
     }
   })
 

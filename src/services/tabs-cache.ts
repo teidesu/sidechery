@@ -28,11 +28,11 @@ export function chromiumRestoreCandidates<T extends Readonly<NativeTab>>(
   return tabs.filter(tab => tab !== shell)
 }
 
-const CHROMIUM_RESTORE_TIMEOUT = 60_000
+export const CHROMIUM_RESTORE_TIMEOUT = 60_000
 const CHROMIUM_RESTORE_RETRIES = 3
 
-// Return false when the startup watch is over, undefined while unchanged, or
-// the shell ID (NOID for an incomplete window without a shell) to retry.
+// Return false to cancel, undefined to keep observing, or a request for another
+// match. The deadline permits one settled check even when the tab list is quiet.
 export function watchChromiumCache(tabs: readonly Readonly<NativeTab>[], now = Date.now()) {
   const startupTabId = tabs.length === 1 && isChromiumStartupTab(tabs[0]) ? tabs[0].id : NOID
   const expires = now + CHROMIUM_RESTORE_TIMEOUT
@@ -41,17 +41,32 @@ export function watchChromiumCache(tabs: readonly Readonly<NativeTab>[], now = D
     JSON.stringify(tabs.map(tab => JSON.stringify([tab.id, tab.pendingUrl || tab.url])).sort())
   let previous = key(chromiumRestoreCandidates(tabs, startupTabId) ?? [])
 
-  return (current: readonly Readonly<NativeTab>[], at = Date.now()): ID | false | undefined => {
-    if (!remaining || at >= expires) return false
+  return (current: readonly Readonly<NativeTab>[], at = Date.now()) => {
     const candidates = chromiumRestoreCandidates(current, startupTabId)
     if (!candidates) return false
-    if (!candidates.length || candidates.some(tab => !tab.url && !tab.pendingUrl)) return
+    const complete = candidates.length && candidates.every(tab => tab.url || tab.pendingUrl)
+    if (at >= expires) {
+      if (!complete || (startupTabId !== NOID && remaining === CHROMIUM_RESTORE_RETRIES))
+        return false
+      return { startupTabId, settled: true }
+    }
+    if (!complete || !remaining) return
     const next = key(candidates)
     if (next === previous) return
     previous = next
     remaining--
-    return startupTabId
+    return { startupTabId, settled: false }
   }
+}
+
+export function hasChromiumCacheOverlap(
+  tabs: readonly Readonly<NativeTab>[],
+  caches: TabCache[][]
+): boolean {
+  const keys = new Set(
+    tabs.map(tab => tabKey(tab.pendingUrl || tab.url, tab.pinned)).filter(Boolean)
+  )
+  return caches.some(cache => cache.some(tab => keys.has(tabKey(tab.url, !!tab.pin))))
 }
 
 function groupIndexes(keys: (string | undefined)[]) {

@@ -126,19 +126,26 @@ describe('Chromium startup cache watch', () => {
     expect(check([tab(1, root)], 600)).toBe(false)
   })
 
-  test('retries only on new or newly resolved tabs and bounds the number of attempts', () => {
+  test('retries only on new or newly resolved tabs, then allows one settled check', () => {
     const check = watchChromiumCache([shell], 0)
     expect(check([shell, tab(2)], 500)).toBeUndefined()
     expect(check([tab(2), shell], 700)).toBeUndefined()
-    expect(check([shell, tab(2, root)], 800)).toBe(1)
-    expect(check([shell, tab(2, root), tab(3, child)], 900)).toBe(1)
-    expect(check([shell, tab(2, root), tab(3, child), tab(4, other)], 1000)).toBe(1)
-    expect(check([shell, tab(2, root), tab(3, child), tab(4, other), tab(5, child)], 1100)).toBe(
-      false
-    )
+    const early = { startupTabId: 1, settled: false }
+    expect(check([shell, tab(2, root)], 800)).toEqual(early)
+    expect(check([shell, tab(2, root), tab(3, child)], 900)).toEqual(early)
+    const last = [shell, tab(2, root), tab(3, child), tab(4, other)]
+    expect(check(last, 1000)).toEqual(early)
+    expect(check([...last, tab(5, child)], 1100)).toBeUndefined()
+    expect(check(last, 60_000)).toEqual({ startupTabId: 1, settled: true })
   })
 
-  test('does not retry an expired startup watch', () => {
+  test('still refuses in-place New Tab navigation at the settled check', () => {
+    const check = watchChromiumCache([shell], 0)
+    expect(check([shell, tab(2, root)], 1000)).toBeTruthy()
+    expect(check([tab(1, root), tab(2, child)], 60_000)).toBe(false)
+  })
+
+  test('does not start watching a new batch after the deadline', () => {
     const check = watchChromiumCache([shell], 0)
     expect(check([shell, tab(2, root)], 60_000)).toBe(false)
   })

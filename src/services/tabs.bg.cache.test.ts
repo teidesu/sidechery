@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { createPlaceholderUrl } from 'src/utils'
 import { NOID } from 'src/defaults'
-import type { Stored, TabCache } from 'src/types'
+import { CHROMIUM_RESTORE_TIMEOUT, watchChromiumCache } from 'src/services/tabs-cache'
+import type { NativeTab, Stored, TabCache } from 'src/types'
 
 const mocks = vi.hoisted(() => ({
   set: vi.fn(),
@@ -44,7 +45,7 @@ function native(windowId: ID, urls: string[]) {
     index,
     url,
     pinned: false,
-  }))
+  })) as NativeTab[]
 }
 
 beforeEach(async () => {
@@ -63,7 +64,9 @@ beforeEach(async () => {
   })
   query.mockResolvedValue([])
   getWindow.mockImplementation(async id => ({ id }))
-  getAllWindows.mockResolvedValue([])
+  getAllWindows.mockImplementation(async () =>
+    Object.keys(Tabs.cacheByWin).map(id => ({ id: Number(id), incognito: false }))
+  )
   vi.stubGlobal('browser', {
     ...browser,
     storage: {
@@ -240,7 +243,7 @@ test('an early partial window cannot take the cache of a later complete window',
   })
 })
 
-test('a close event in a cold worker removes the retained cache by session identity', async () => {
+test('a cold worker marks closed caches and only a subsequent live save prunes disk', async () => {
   const open = [{ id: 9, url: b, uniqWinId: 'still-open' }]
   stored.tabsDataCache = [oldCache, open]
   sessionIds.set(1, 'previous-session')
@@ -250,8 +253,25 @@ test('a close event in a cold worker removes the retained cache by session ident
   Windows.setupWindowsListeners()
   const [close] = onRemoved.addListener.mock.calls[0]
   close(1)
-  await vi.waitFor(() => expect(stored.tabsDataCache).toEqual([open]))
+  await vi.waitFor(() => expect(Object.values(sessionStorage).flat()).toEqual(['previous-session']))
+  expect(stored.tabsDataCache).toEqual([oldCache, open])
   expect(mocks.getWindowValue).toHaveBeenCalledWith(1, 'uniqWinId')
+
+  // A new worker must not rematch the closed window, or delete its disk backup
+  // merely because it claims another cache.
+  vi.resetModules()
+  Tabs = await import('src/services/tabs.bg')
+  query.mockResolvedValueOnce(native(3, [a, b, c]))
+  await expect(Tabs.getChromiumTabsCache(3, 'new-window')).resolves.toBeUndefined()
+  query.mockResolvedValueOnce(native(2, [b]))
+  await expect(Tabs.getChromiumTabsCache(2, 'live-window')).resolves.toMatchObject({
+    200: { url: b },
+  })
+  expect(stored.tabsDataCache).toContainEqual(oldCache)
+  const live = [{ id: 200, url: b, uniqWinId: 'live-window' }]
+  Tabs.cacheTabsData(2, live, 0)
+  await vi.runAllTimersAsync()
+  expect(stored.tabsDataCache).toEqual([live])
 })
 
 test('the final close expires in this browser session but keeps the fallback across a real restart', async () => {
@@ -290,3 +310,115 @@ test('caps the unmatched tail across worker lifetimes without dropping the fresh
   await vi.runAllTimersAsync()
   expect(stored.tabsDataCache).toEqual([second, first, ...retained.slice(0, 63)])
 })
+
+test('same-session native IDs recover the surviving tree after a tab closes and the worker restarts', async () => {
+  const current = oldCache.map((entry, i) => ({
+    ...entry,
+    id: 100 + i,
+    parentId: i ? 99 + i : undefined,
+    uniqWinId: i ? undefined : 'previous-session',
+  }))
+  Tabs.cacheTabsData(1, current, 0)
+  await vi.runAllTimersAsync()
+  vi.resetModules()
+  Tabs = await import('src/services/tabs.bg')
+  query.mockResolvedValueOnce(native(1, ['https://navigated.test/', b]))
+  const restored = await Tabs.getChromiumTabsCache(1, 'previous-session')
+  expect(restored).toMatchObject({
+    100: { panelId: 'tree' },
+    101: { parentId: 100, panelId: 'tree' },
+  })
+  expect(restored).not.toHaveProperty('102')
+})
+
+test.each([
+  ['permanently missing', [a, b]],
+  ['new native', [a, b, c, 'https://new.test/']],
+])('restores a useful subset for a stable window with a %s tab', async (_, urls) => {
+  const tabs = native(1, urls)
+  query.mockResolvedValue(tabs)
+  await expect(Tabs.getChromiumTabsCache(1, 'restored')).resolves.toBeNull()
+  const check = watchChromiumCache(tabs, 0)
+  expect(check(tabs, 1000)).toBeUndefined()
+  const retry = check(tabs, CHROMIUM_RESTORE_TIMEOUT)
+  if (!retry) throw Error('Expected a settled check')
+  const result = await Tabs.getChromiumTabsCache(1, 'restored', retry.startupTabId, retry.settled)
+  expect(result).toMatchObject({
+    100: { panelId: 'tree', id: 100 },
+    101: { parentId: 100, panelId: 'tree' },
+  })
+  expect(result).not.toHaveProperty('103')
+  if (urls.length === 2) expect(stored.tabsDataCache).toContainEqual(oldCache)
+})
+
+test('does not settle a weak cache while another restoring window is competing for it', async () => {
+  const extra = 'https://new.test/'
+  query.mockResolvedValue([...native(1, [a, b, c, extra]), ...native(2, [a, b])])
+  await expect(Tabs.getChromiumTabsCache(1, 'settled', NOID, true)).resolves.toBeUndefined()
+  expect(stored.tabsDataCache).toEqual([oldCache])
+  expect(mocks.set).not.toHaveBeenCalled()
+})
+
+test('a sub-threshold crash batch keeps the sidebar watching until later tabs arrive', async () => {
+  const shell = native(1, [newtab])
+  query.mockResolvedValueOnce(shell)
+  await expect(Tabs.getChromiumTabsCache(1, 'crash-window')).resolves.toBeNull()
+  const check = watchChromiumCache(shell, 0)
+  const first = native(1, [newtab, a])
+  const firstRetry = check(first, 1000)
+  if (!firstRetry) throw Error('Expected the first restore batch')
+  query.mockResolvedValueOnce(first)
+  await expect(
+    Tabs.getChromiumTabsCache(1, 'crash-window', firstRetry.startupTabId, firstRetry.settled)
+  ).resolves.toBeNull()
+  expect(mocks.set).not.toHaveBeenCalled()
+  const complete = native(1, [newtab, a, b, c])
+  const nextRetry = check(complete, 6000)
+  if (!nextRetry) throw Error('Expected the later restore batch')
+  query.mockResolvedValueOnce(complete)
+  await expect(
+    Tabs.getChromiumTabsCache(1, 'crash-window', nextRetry.startupTabId, nextRetry.settled)
+  ).resolves.toMatchObject({
+    102: { parentId: 101, panelId: 'tree' },
+    103: { parentId: 102, customTitle: 'Late child' },
+  })
+})
+
+test('keeps every restart cache during sequential Quit close events, including a pre-quit debounce', async () => {
+  const first = [{ id: 100, url: a, uniqWinId: 'first' }]
+  const second = [{ id: 200, url: b, uniqWinId: 'second' }]
+  stored.tabsDataCache = []
+  Tabs.cacheTabsData(1, first, 0)
+  Tabs.cacheTabsData(2, second, 0)
+  await vi.runAllTimersAsync()
+  expect(stored.tabsDataCache).toEqual([first, second])
+  mocks.set.mockClear()
+
+  const Windows = await import('src/services/windows.bg')
+  Windows.setupWindowsListeners()
+  const [close] = onRemoved.addListener.mock.calls[0]
+  Tabs.cacheTabsData(2, second, 300)
+  getAllWindows.mockResolvedValue([{ id: 2, incognito: false }])
+  close(1)
+  await vi.runAllTimersAsync()
+  expect(Object.values(sessionStorage).flat()).toEqual(['first'])
+  expect(stored.tabsDataCache).toEqual([first, second])
+  getAllWindows.mockResolvedValue([])
+  close(2)
+  await vi.runAllTimersAsync()
+  expect(Object.values(sessionStorage).flat()).toEqual(['second', 'first'])
+  expect(stored.tabsDataCache).toEqual([first, second])
+  expect(mocks.set).not.toHaveBeenCalled()
+})
+
+test.each([false, true])(
+  'does not flush a pending cache when the final live window is gone (close event: %s)',
+  async notifyClose => {
+    Tabs.cacheTabsData(1, [{ id: 100, url: a, uniqWinId: 'working' }], 300)
+    if (notifyClose) await Tabs.removeChromiumWindowCache(1)
+    getAllWindows.mockResolvedValue([{ id: 2, incognito: true }])
+    await vi.runAllTimersAsync()
+    expect(stored.tabsDataCache).toEqual([oldCache])
+    expect(mocks.set).not.toHaveBeenCalled()
+  }
+)

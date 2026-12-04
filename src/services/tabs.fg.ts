@@ -22,7 +22,7 @@ import * as Preview from 'src/services/tabs.fg.preview'
 import * as SessionValues from 'src/services/session-values'
 import * as TabsApi from 'src/services/tabs-api'
 import * as Info from 'src/services/info'
-import { watchChromiumCache } from 'src/services/tabs-cache'
+import { CHROMIUM_RESTORE_TIMEOUT, watchChromiumCache } from 'src/services/tabs-cache'
 
 import * as Tabs from 'src/services/tabs.fg'
 
@@ -287,6 +287,7 @@ export function unload(): void {
   Tabs.resetTabsListeners()
   Tabs.cancelSavingTabData()
   Tabs.cancelCachingTabsData()
+  stopChromiumCacheWatch()
 
   reactive.pinnedIds = []
   reactive.recentlyRemovedLen = 0
@@ -331,9 +332,20 @@ export function reloadInShadowMode() {
 // }
 
 let chromiumCacheWatch: ReturnType<typeof watchChromiumCache> | undefined
+let chromiumCacheWatchTimeout: number | undefined
 let chromiumCacheChecked = false
 let checkingChromiumStartupRestore = false
 let chromiumStartupCache: Record<ID, T.TabCache> | undefined
+
+function startChromiumCacheWatch(nativeTabs: T.NativeTab[]) {
+  chromiumCacheWatch = watchChromiumCache(nativeTabs)
+  chromiumCacheWatchTimeout = setTimeout(() => Tabs.cacheTabsData(0), CHROMIUM_RESTORE_TIMEOUT)
+}
+
+function stopChromiumCacheWatch() {
+  clearTimeout(chromiumCacheWatchTimeout)
+  chromiumCacheWatch = undefined
+}
 
 async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Promise<void> {
   if (!Sidebar.hasTabs) {
@@ -402,8 +414,7 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
       tabsCache = Object.fromEntries(isWindowTabsLocked.cache.map(tab => [tab.id, tab]))
     } else if (Info.isChromium && !Windows.incognito) {
       const result = startupCache ?? (await requestChromiumTabsCache())
-      if (!chromiumCacheChecked && result === null)
-        chromiumCacheWatch = watchChromiumCache(nativeTabs)
+      if (!chromiumCacheChecked && result === null) startChromiumCacheWatch(nativeTabs)
       chromiumCacheChecked = true
       tabsCache = result ?? undefined
     } else if (storage.tabsDataCache) {
@@ -784,11 +795,11 @@ function findCachedData(
   return result
 }
 
-function requestChromiumTabsCache(startupTabId?: ID) {
+function requestChromiumTabsCache(startupTabId?: ID, settled = false) {
   const request =
     startupTabId === undefined
       ? IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId)
-      : IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId, startupTabId)
+      : IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId, startupTabId, settled)
   return request.catch(err => {
     Logs.warn('Tabs: Cannot get Chromium window cache:', err)
     return undefined
@@ -810,19 +821,27 @@ export function cacheTabsData(delay = 300): void {
     if (Info.isChromium && chromiumCacheWatch) {
       if (checkingChromiumStartupRestore) return
       const retry = chromiumCacheWatch(Tabs.list)
-      if (retry === false) chromiumCacheWatch = undefined
-      else if (retry !== undefined) {
+      if (retry === false) stopChromiumCacheWatch()
+      else if (retry) {
+        const watch = chromiumCacheWatch
         checkingChromiumStartupRestore = true
-        const recovered = await requestChromiumTabsCache(retry)
+        const recovered = await requestChromiumTabsCache(retry.startupTabId, retry.settled)
         checkingChromiumStartupRestore = false
-        if (recovered !== null) chromiumCacheWatch = undefined
-        if (!Tabs.ready || Tabs.tabsReinitializing) return
+        if (watch !== chromiumCacheWatch || !Tabs.ready || Tabs.tabsReinitializing) return
+        if (recovered === null && !retry.settled) {
+          Tabs.cacheTabsData()
+          return
+        }
+        stopChromiumCacheWatch()
         if (recovered) {
           chromiumStartupCache = recovered
           Tabs.reinitTabs(0)
           return
         }
-        if (recovered === null) Tabs.cacheTabsData()
+      } else {
+        // Don't publish provisional state as an owned window: other restoring
+        // windows must still be considered for the same old cache.
+        return
       }
     }
     // Logs.info('Tabs.cacheTabsData: Caching...')
@@ -3124,4 +3143,5 @@ export function renderFaviconInto(
 export const TESTING = {
   restoreTab,
   restoreTabsFromCache,
+  startChromiumCacheWatch,
 }
