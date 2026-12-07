@@ -242,6 +242,7 @@ export interface SavedGroup {
 export interface PlaceholderInfo {
   url: string
   title?: string
+  deferred?: boolean
 }
 
 /**

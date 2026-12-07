@@ -22,6 +22,11 @@ import * as Preview from 'src/services/tabs.fg.preview'
 import * as SessionValues from 'src/services/session-values'
 import * as TabsApi from 'src/services/tabs-api'
 import * as Info from 'src/services/info'
+import {
+  CHROMIUM_RESTORE_TIMEOUT,
+  getChromiumStartupTabId,
+  watchChromiumCache,
+} from 'src/services/tabs-cache'
 
 import * as Tabs from 'src/services/tabs.fg'
 
@@ -106,6 +111,7 @@ export function reactivate(r: T.Reactivator<any>) {
 export function mutateNativeTabToSideberyTab(nativeTab: T.NativeTab): T.Tab {
   const tab = nativeTab as T.Tab
 
+  if (Info.isChromium) tab.url ??= ''
   if (tab.renderId === undefined) tab.renderId = tab.id
   if (!tab.cookieStoreId) tab.cookieStoreId = D.DEFAULT_CONTAINER_ID
   if (tab.isParent === undefined) tab.isParent = false
@@ -285,6 +291,7 @@ export function unload(): void {
   Tabs.resetTabsListeners()
   Tabs.cancelSavingTabData()
   Tabs.cancelCachingTabsData()
+  stopChromiumCacheWatch()
 
   reactive.pinnedIds = []
   reactive.recentlyRemovedLen = 0
@@ -328,8 +335,32 @@ export function reloadInShadowMode() {
 //   Logs.info(msg, '\n' + dbg.join('\n'))
 // }
 
+let chromiumCacheWatch: ReturnType<typeof watchChromiumCache> | undefined
+let chromiumCacheWatchTimeout: number | undefined
+let chromiumCacheWatchExpired = false
+let chromiumCacheChecked = false
+let checkingChromiumStartupRestore = false
+let chromiumStartupCache: Record<ID, T.TabCache> | undefined
+
+function startChromiumCacheWatch(nativeTabs: T.NativeTab[]) {
+  chromiumCacheWatch = watchChromiumCache(nativeTabs)
+  chromiumCacheWatchTimeout = setTimeout(() => {
+    chromiumCacheWatchExpired = true
+    Tabs.cacheTabsData(0)
+  }, CHROMIUM_RESTORE_TIMEOUT)
+}
+
+function stopChromiumCacheWatch() {
+  clearTimeout(chromiumCacheWatchTimeout)
+  chromiumCacheWatch = undefined
+  chromiumCacheWatchExpired = false
+}
+
 async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Promise<void> {
-  if (!Sidebar.hasTabs) return
+  if (!Sidebar.hasTabs) {
+    chromiumStartupCache = undefined
+    return
+  }
 
   const ts = performance.now()
   Logs.info('Tabs.restoreTabsState')
@@ -349,17 +380,23 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
     throw Err.TabsLocked
   }
 
+  const startupCache = chromiumStartupCache
+  chromiumStartupCache = undefined
+
   // Clear deferredEventHandling
   deferredEventHandling = []
 
   if (!Tabs.listenersAreSet) Tabs.setupTabsListeners()
 
   const sessionOnly = src === LoadSrc.SessionOnly
+  const windowId = Info.isChromium ? Windows.id : browser.windows.WINDOW_ID_CURRENT
   const results = await Promise.allSettled([
-    browser.tabs.query({ windowId: browser.windows.WINDOW_ID_CURRENT }),
-    sessionOnly ? ({} as T.Stored) : browser.storage.local.get<T.Stored>('tabsDataCache'),
+    browser.tabs.query({ windowId }),
+    sessionOnly || Info.isChromium
+      ? ({} as T.Stored)
+      : browser.storage.local.get<T.Stored>('tabsDataCache'),
   ])
-  const nativeTabs = Utils.settledOr(results[0], [])
+  let nativeTabs = Utils.settledOr(results[0], [])
   const storage = Utils.settledOr(results[1], {})
   let tabsWasMoved = false
 
@@ -374,26 +411,49 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
 
   let tabs: T.Tab[] | undefined
   let tabsCache: Record<ID, T.TabCache> | undefined
+  let nativeIdsBeforeRefresh: Set<string> | undefined
   let tabsSessionData: (T.TabSessionData | undefined)[] | undefined
 
   const lastPanel = Sidebar.panels.find(p => Utils.isTabsPanel(p))
   if (!lastPanel) return Logs.err('Cannot load tabs: No tabs panels')
 
-  // Find the most appropriate cache data
-  if (storage.tabsDataCache && !sessionOnly) {
-    tabsCache = findCachedData(nativeTabs, storage.tabsDataCache)
+  // Chromium claims caches in the background, with all live windows in view.
+  if (!sessionOnly) {
+    if (Info.isChromium && isWindowTabsLocked) {
+      tabsCache = Object.fromEntries(isWindowTabsLocked.cache.map(tab => [tab.id, tab]))
+    } else if (Info.isChromium && !Windows.incognito) {
+      const shellId = getChromiumStartupTabId(nativeTabs)
+      const result = startupCache ?? (await requestChromiumTabsCache(shellId))
+      if (!chromiumCacheChecked && result === null) startChromiumCacheWatch(nativeTabs)
+      chromiumCacheChecked = true
+      tabsCache = result ?? undefined
+      // The first restored batch can arrive between the sidebar and background queries.
+      if (!startupCache && tabsCache) {
+        const knownIds = new Set(nativeTabs.map(tab => String(tab.id)))
+        if (Object.keys(tabsCache).some(id => !knownIds.has(id))) {
+          nativeIdsBeforeRefresh = knownIds
+          nativeTabs = await browser.tabs.query({ windowId }).catch(() => nativeTabs)
+        }
+      }
+    } else if (storage.tabsDataCache) {
+      tabsCache = findCachedData(nativeTabs, storage.tabsDataCache)
+    }
   }
 
-  // Restore tabs data from cache
-  if (tabsCache) {
+  // Use explicit creation data first; otherwise prefer current Chromium session
+  // values and use the persistent cache for tabs without them after a restart.
+  if (tabsCache && (!Info.isChromium || isWindowTabsLocked)) {
     tabs = restoreTabsFromCache([...nativeTabs], tabsCache, lastPanel)
   }
 
   // From session data
   else {
-    const querying = nativeTabs.map(t =>
-      SessionValues.getTabValue<T.TabSessionData>(t.id, 'data').catch(() => undefined)
-    )
+    const querying = nativeTabs.map(({ id }) => {
+      // Late-restored tabs may have provisional session data from onCreated.
+      const arrivedDuringRefresh = nativeIdsBeforeRefresh && !nativeIdsBeforeRefresh.has(String(id))
+      if (tabsCache?.[id] && (tabsCache === startupCache || arrivedDuringRefresh)) return
+      return SessionValues.getTabValue<T.TabSessionData>(id, 'data').catch(() => undefined)
+    })
     try {
       tabsSessionData = (await Promise.all(querying)) ?? []
     } catch (err) {
@@ -401,7 +461,9 @@ async function restoreTabsState(src?: LoadSrc, ignoreLockedTabs?: boolean): Prom
       tabsSessionData = []
     }
 
-    tabs = restoreTabsFromSessionData([...nativeTabs], tabsSessionData, lastPanel)
+    tabs = tabsCache
+      ? restoreTabsFromCache(nativeTabs, tabsCache, lastPanel, tabsSessionData)
+      : restoreTabsFromSessionData([...nativeTabs], tabsSessionData, lastPanel)
   }
 
   // dbgTabs('Tabs.restoreTabsState: Restored:', tabs)
@@ -547,7 +609,7 @@ function restoreTab(
 
   // Set panel
   const panel = Sidebar.panelsById[props?.panelId ?? D.NOID]
-  if (panel) {
+  if (panel && (!Info.isChromium || Utils.isTabsPanel(panel))) {
     // Panel is found
     if (tab.pinned && Settings.state.pinnedTabsPosition !== 'panel') {
       // Set the first tabs panel (fallbackPanelId) as the panel for global pinned tabs
@@ -580,7 +642,8 @@ function restoreTab(
 function restoreTabsFromCache(
   nativeTabs: T.NativeTab[],
   cache: Record<ID, T.TabCache>,
-  fallbackPanel: T.Panel
+  fallbackPanel: T.Panel,
+  sessionData?: (T.TabSessionData | undefined)[]
 ): T.Tab[] {
   Logs.info('Tabs.restoreTabsFromCache')
 
@@ -593,11 +656,17 @@ function restoreTabsFromCache(
     if (data) idsMap[data.id] = nativeTab.id
   }
 
+  const sessionIds = sessionData
+    ? Object.fromEntries(nativeTabs.map(tab => [tab.id, tab.id]))
+    : idsMap
+
   // Go through tabs and restore sidebery props
   byId = {}
-  for (const nativeTab of [...nativeTabs]) {
-    const data = cache[nativeTab.id]
-    const tab = restoreTab(nativeTab, idsMap, fallbackPanel.id, data)
+  for (const [index, nativeTab] of nativeTabs.entries()) {
+    const saved = sessionData?.[index]
+    const tab = saved
+      ? restoreTab(nativeTab, sessionIds, fallbackPanel.id, saved)
+      : restoreTab(nativeTab, idsMap, fallbackPanel.id, cache[nativeTab.id])
 
     // Update fallback panel so the next tab without panelId will be appended to it
     if (!tab.pinned) fallbackPanel = Sidebar.panelsById[tab.panelId] ?? fallbackPanel
@@ -740,6 +809,17 @@ function findCachedData(
   return result
 }
 
+function requestChromiumTabsCache(startupTabId?: ID, settled?: boolean) {
+  const args: [startupTabId?: ID, settled?: boolean] = []
+  if (startupTabId !== undefined || settled !== undefined) args.push(startupTabId)
+  if (settled !== undefined) args.push(settled)
+  const request = IPC.bg('getChromiumTabsCache', Windows.id, Windows.uniqWinId, ...args)
+  return request.catch(err => {
+    Logs.warn('Tabs: Cannot get Chromium window cache:', err)
+    return undefined
+  })
+}
+
 /**
  * Save tabs data
  */
@@ -750,8 +830,34 @@ export function cacheTabsData(delay = 300): void {
   if (Windows.incognito) return
 
   if (cacheTabsDataTimeout) clearTimeout(cacheTabsDataTimeout)
-  cacheTabsDataTimeout = setTimeout(() => {
+  cacheTabsDataTimeout = setTimeout(async () => {
     if (Tabs.tabsReinitializing) return
+    if (Info.isChromium && chromiumCacheWatch) {
+      if (checkingChromiumStartupRestore) return
+      const retry = chromiumCacheWatch(Tabs.list, undefined, chromiumCacheWatchExpired)
+      if (retry === false) stopChromiumCacheWatch()
+      else if (retry) {
+        const watch = chromiumCacheWatch
+        checkingChromiumStartupRestore = true
+        const recovered = await requestChromiumTabsCache(retry.startupTabId, retry.settled)
+        checkingChromiumStartupRestore = false
+        if (watch !== chromiumCacheWatch || !Tabs.ready || Tabs.tabsReinitializing) return
+        if (recovered === null && !retry.settled) {
+          Tabs.cacheTabsData(chromiumCacheWatchExpired ? 0 : undefined)
+          return
+        }
+        stopChromiumCacheWatch()
+        if (recovered) {
+          chromiumStartupCache = recovered
+          Tabs.reinitTabs(0)
+          return
+        }
+      } else {
+        // Don't publish provisional state as an owned window: other restoring
+        // windows must still be considered for the same old cache.
+        return
+      }
+    }
     // Logs.info('Tabs.cacheTabsData: Caching...')
 
     const data = []
@@ -2920,14 +3026,16 @@ export function updateTooltip(tabId: ID) {
   tab.reactive.tooltip = Settings.state.previewTabs ? '' : getTooltip(tab)
 }
 export function getTooltip(tab: T.Tab): string {
+  const deferred = Utils.getDeferredTabInfo(tab.url) ?? Utils.getDeferredTabInfo(tab.pendingUrl)
+  const url = deferred?.url ?? tab.url
   let decodedUrl
   try {
-    decodedUrl = decodeURI(tab.url)
+    decodedUrl = decodeURI(url)
   } catch (err) {
-    decodedUrl = tab.url
+    decodedUrl = url
   }
 
-  let str = `${tab.title}`
+  let str = deferred ? deferred.title || deferred.url : `${tab.title}`
   if (Settings.state.tabsUrlInTooltip === 'full') {
     str += `\n---\n${decodedUrl}`
   } else if (Settings.state.tabsUrlInTooltip === 'stripped') {
@@ -2985,7 +3093,9 @@ function updateSuccession(exclude?: readonly ID[]) {
 }
 
 export function getDisplayTitle(tab: T.Tab): string {
-  return tab.customTitle ?? (tab.title || (Info.isChromium ? tab.url || tab.pendingUrl || '' : ''))
+  const deferred = Utils.getDeferredTabInfo(tab.url || tab.pendingUrl)
+  const title = deferred ? deferred.title || deferred.url : tab.title
+  return tab.customTitle ?? (title || (Info.isChromium ? tab.url || tab.pendingUrl || '' : ''))
 }
 
 export function renderTitle(tab: T.Tab, forcedTitle?: string) {
@@ -3045,5 +3155,8 @@ export function renderFaviconInto(
 }
 
 export const TESTING = {
+  restoreTabsState,
   restoreTab,
+  restoreTabsFromCache,
+  startChromiumCacheWatch,
 }

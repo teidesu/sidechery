@@ -1,12 +1,13 @@
 /* eslint no-console: off */
 import type { ParsedTheme, SrcVars } from 'src/services/styles'
 import type { PlaceholderPageInitData } from 'src/services/tabs.bg'
-import { decodePlaceholderInfo, toCSSVarName } from 'src/utils'
+import { decodePlaceholderInfo, getDeferredTabInfo, toCSSVarName } from 'src/utils'
 import * as Logs from './url.logs'
 import * as IPPC from 'src/services/ippc.page'
 import * as Info from 'src/services/info'
 import { InstanceType } from 'src/enums'
 import { PAGE_HASH_RE } from 'src/defaults'
+import { openDeferredTab } from './deferred'
 
 let prefix = ''
 let url = ''
@@ -34,10 +35,14 @@ void (async () => {
     Logs.err('Cannot parse url')
     const titleNoteEl = document.getElementById('title_note')
     if (titleNoteEl) titleNoteEl.textContent = 'Cannot parse url...'
+    document.body.removeAttribute('data-loading')
     return
   }
 
-  document.title = title
+  const deferred = getDeferredTabInfo(window.location.href)
+  document.title = title || deferred?.url || ''
+  if (deferred && (await openDeferredTab(deferred.url))) return
+  document.body.removeAttribute('data-loading')
 
   const initData: PlaceholderPageInitData = await IPPC.init(InstanceType.url, setHash, {})
 

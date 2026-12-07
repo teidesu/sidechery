@@ -81,6 +81,11 @@ export async function createSnapshot(auto = false): Promise<Snapshot | undefined
 
     for (const tab of window.tabs) {
       const snapTab: SnapTab = { url: tab.url, title: tab.title, panelId: tab.panelId ?? NOID }
+      if (Info.isChromium) {
+        snapTab.url = tab.pendingUrl || tab.url || 'about:newtab'
+        const deferred = Utils.getDeferredTabInfo(snapTab.url)
+        if (deferred) snapTab.title = deferred.title || deferred.url
+      }
       const parent = snapTabsById[tab.parentId ?? NOID]
       if (parent && parent.panelId === tab.panelId) snapTab.lvl = (parent.lvl ?? 0) + 1
       if (tab.pinned) {
@@ -503,7 +508,7 @@ async function openWindow(
   const firstItem = items[0]
   if (firstItem) firstItem.active = true
 
-  await Windows.createWithTabs(items, { incognito: incognito })
+  await Windows.createWithTabs(items, { incognito: incognito }, true)
 }
 
 const sizeCalcBuffer = new Uint8Array(MAX_SIZE_LIMIT * 1024 + 4)

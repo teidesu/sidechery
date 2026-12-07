@@ -5,6 +5,7 @@ import * as Tabs from 'src/services/tabs.bg'
 import * as Windows from 'src/services/windows.bg'
 import * as IPC from 'src/services/ipc'
 import * as SessionValues from 'src/services/session-values'
+import { createGroupUrl, createPlaceholderUrl } from 'src/utils'
 
 const browserFamily = vi.hoisted(() => ({ firefox: false }))
 vi.mock('src/services/info', async importOriginal => ({
@@ -79,6 +80,25 @@ describe('snapshot tree data after a background worker restart', () => {
     await expect(Tabs.updateBgTabsTreeData()).resolves.toBeUndefined()
     expect(root.panelId).toBe(NOID)
     expect(child.parentId).toBe(NOID)
+  })
+
+  test('does not reload deferred tabs when the sidebar reconnects', async () => {
+    const deferred = createPlaceholderUrl({ url: 'https://example.com/', deferred: true })
+    const ordinary = createPlaceholderUrl({ url: 'javascript:alert(1)' })
+    const reload = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('browser', { ...browser, tabs: { ...browser.tabs, reload } })
+    try {
+      const tabs = [
+        { id: 1, windowId: 1, url: deferred, pendingUrl: 'https://example.com/' },
+        { id: 2, windowId: 1, url: '', pendingUrl: deferred },
+        { id: 3, windowId: 1, url: ordinary },
+        { id: 4, windowId: 1, url: createGroupUrl('Group') },
+      ] as BgTab[]
+      await Tabs.initInternalPageScripts(tabs)
+      expect(reload.mock.calls).toEqual([[3], [4]])
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   test('keeps Firefox tree handling unchanged', async () => {

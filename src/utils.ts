@@ -603,6 +603,31 @@ export function parsePlaceholderUrl(url: string): T.PlaceholderInfo {
   return decodePlaceholderInfo(data)
 }
 
+// Load web and content pages on selection. Browser-owned and existing extension
+// pages can open directly without loading the original site.
+const DEFERRED_TAB_PROTOCOL_RE = /^(https?|file|data|blob|ftp):/i
+
+export function deferTabUrl(url?: string, title?: string): string | undefined {
+  if (!Info.isChromium || !url || !DEFERRED_TAB_PROTOCOL_RE.test(url)) return url
+  return createPlaceholderUrl({ url, title, deferred: true })
+}
+
+export function getDeferredTabInfo(url?: string): T.PlaceholderInfo | undefined {
+  if (!Info.isChromium || !url || !isPlaceholderUrl(url)) return
+  try {
+    const info = parsePlaceholderUrl(url)
+    if (
+      info.deferred === true &&
+      typeof info.url === 'string' &&
+      DEFERRED_TAB_PROTOCOL_RE.test(info.url)
+    ) {
+      return info
+    }
+  } catch {
+    // Invalid placeholder URLs are handled by the placeholder page.
+  }
+}
+
 export function decodePlaceholderInfo(info: string): T.PlaceholderInfo {
   if (info.startsWith('_')) {
     const binString = atob(info.slice(1))

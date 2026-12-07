@@ -37,6 +37,7 @@ export interface IPCNodeInfo {
 export type BgActions = {
   init?: any
   cacheTabsData: typeof Tabs.cacheTabsData
+  getChromiumTabsCache: typeof Tabs.getChromiumTabsCache
   getGroupPageInitData: typeof Tabs.getGroupPageInitData
   getPlaceholderPageInitData: typeof Tabs.getPlaceholderPageInitData
   tabsApiProxy: typeof Tabs.tabsApiProxy

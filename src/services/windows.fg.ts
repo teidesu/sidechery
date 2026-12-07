@@ -42,12 +42,15 @@ export function setCurrentId(newId: ID) {
 }
 
 export async function load(): Promise<void> {
-  const winData = await Promise.all([
-    browser.windows.getCurrent({ populate: false }),
-    SessionValues.getWindowValue<string>(browser.windows.WINDOW_ID_CURRENT, 'uniqWinId'),
+  const gettingWindow = browser.windows.getCurrent({ populate: false })
+  const sessionWindowId = Info.isChromium
+    ? ((await gettingWindow).id ?? NOID)
+    : browser.windows.WINDOW_ID_CURRENT
+  const [currentWindow, savedId] = await Promise.all([
+    gettingWindow,
+    SessionValues.getWindowValue<string>(sessionWindowId, 'uniqWinId'),
   ])
-  const currentWindow = winData[0]
-  uniqWinId = winData[1] ?? NOID
+  uniqWinId = savedId ?? NOID
 
   // Workaround for https://bugzilla.mozilla.org/show_bug.cgi?id=1660564
   if (Info.isSidebar && currentWindow.type !== 'normal') {
@@ -58,7 +61,8 @@ export async function load(): Promise<void> {
   // Generate unique window id
   if (uniqWinId === NOID) {
     uniqWinId = Utils.uid()
-    SessionValues.setWindowValue(browser.windows.WINDOW_ID_CURRENT, 'uniqWinId', uniqWinId)
+    const savingId = SessionValues.setWindowValue(sessionWindowId, 'uniqWinId', uniqWinId)
+    if (Info.isChromium) await savingId.catch(err => Logs.warn('Cannot save window identity:', err))
   }
 
   incognito = currentWindow.incognito

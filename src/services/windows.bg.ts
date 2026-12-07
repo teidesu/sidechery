@@ -46,7 +46,8 @@ let globalTabsLockCounter = 0
 
 export async function createWithTabs(
   tabsInfo: ItemInfo[],
-  conf?: browser.windows.CreateData
+  conf?: browser.windows.CreateData,
+  deferInactive = false
 ): Promise<boolean> {
   Logs.info('Windows.createWithTabs', tabsInfo.length)
 
@@ -109,13 +110,17 @@ export async function createWithTabs(
     processingTabs.push(browser.tabs.move(ids, { index: 0, windowId: window.id }))
   } else {
     // Create
+    const lazyRestore = Info.isChromium && deferInactive
+    const activeItem = lazyRestore ? (tabsInfo.find(tab => tab.active) ?? tabsInfo[0]) : undefined
     let index = 0
     for (const info of tabsInfo) {
       type CreateProps = browser.tabs.CreateProperties
       const conf: CreateProps = { url: info.url, windowId: window.id, index: index++ }
       if (info.pinned) conf.pinned = true
-      if (info.active) conf.active = true
-      else conf.active = false
+      conf.active = lazyRestore ? info === activeItem : !!info.active
+      // Chromium's default spanning mode cannot load extension pages in private tabs.
+      if (lazyRestore && !isPrivate && !conf.active)
+        conf.url = Utils.deferTabUrl(info.url, info.title)
 
       if (info.url && !info.pinned && !info.active) conf.discarded = true
       if (info.title && conf.discarded) conf.title = info.title
@@ -182,7 +187,7 @@ export async function createWithTabs(
     idsMap[srcInfo.id] = tab.id
   }
 
-  Tabs.cacheTabsData(window.id, cache, 0)
+  if (!Info.isChromium || !isPrivate) Tabs.cacheTabsData(window.id, cache, 0)
 
   // Update succession for the initial tab
   const firstTab = processedTabs[0]
@@ -252,10 +257,16 @@ function onWindowCreated(nativeWin: browser.windows.Window): void {
 
 function onWindowRemoved(windowId: ID): void {
   const window = byId.get(windowId)
+  if (Info.isChromium && !window?.incognito) {
+    // The close event can wake the worker before its window model is populated.
+    Tabs.removeChromiumWindowCache(windowId).catch(err => {
+      Logs.warn('Cannot remove closed window cache:', err)
+    })
+  }
   if (!window) return
 
   byId.delete(windowId)
-  delete Tabs.cacheByWin[windowId]
+  if (!Info.isChromium) delete Tabs.cacheByWin[windowId]
 
   if (window.tabs) {
     for (const tab of window.tabs) {

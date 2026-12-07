@@ -103,6 +103,7 @@ import * as IPC from 'src/services/ipc'
 import * as Logs from 'src/services/logs'
 import * as SetupPage from 'src/services/setup-page.fg'
 import * as TabsApi from 'src/services/tabs-api'
+import * as Info from 'src/services/info'
 import DropDownButton from 'src/components/drop-down-button.vue'
 import SnapTab from './snapshots.tab.vue'
 
@@ -278,10 +279,19 @@ async function openSelectedTabs(how: SnapOpenType): Promise<void> {
   }
 
   if (how === SnapOpenType.CurrentPanel) {
-    const activePanel = await browser.sidebarAction
-      .isOpen({ windowId: Windows.id })
-      .then(isOpen => (isOpen ? IPC.sidebar(Windows.id, 'getActivePanelConfig') : undefined))
-      .catch(() => undefined)
+    const windowId = Windows.id
+    let activePanel
+    if (Info.isChromium) {
+      activePanel = await IPC.sidebar(windowId, 'getActivePanelConfig').catch(() => undefined)
+      if (!Windows.incognito) {
+        for (const item of items) item.url = Utils.deferTabUrl(item.url, item.title)
+      }
+    } else {
+      activePanel = await browser.sidebarAction
+        .isOpen({ windowId })
+        .then(isOpen => (isOpen ? IPC.sidebar(windowId, 'getActivePanelConfig') : undefined))
+        .catch(() => undefined)
+    }
     if (Utils.isTabsPanel(activePanel)) {
       await IPC.sidebar(Windows.id, 'openTabs', items, { panelId: activePanel.id })
     } else if (activePanel) {
@@ -318,9 +328,12 @@ async function openSelectedTabs(how: SnapOpenType): Promise<void> {
       }
     }
   } else {
-    await IPC.bg('createWindowWithTabs', items, {
-      incognito: how === SnapOpenType.NewPrivateWindow,
-    })
+    await IPC.bg(
+      'createWindowWithTabs',
+      items,
+      { incognito: how === SnapOpenType.NewPrivateWindow },
+      true
+    )
   }
 }
 
